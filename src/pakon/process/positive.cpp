@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <format>
+#include <limits>
 #include <thread>
 
 namespace pakon::process {
@@ -14,6 +15,9 @@ namespace {
 constexpr std::size_t kBins = 4000; // density 0..4 in 0.001 steps
 constexpr double kBinWidth = 0.001;
 constexpr double kMinT = 1e-4;
+// A picture this much denser (99.9 %) than the roll's median picture is
+// left out of the roll's densities (measure_positive).
+constexpr double kOutlierDensity = 1.0; // 7922: pictures up to 0.8 over the median, leader 1.5+
 
 // Flat-field factor per channel and film pixel: t = (raw - dark) * k.
 struct FlatField {
@@ -127,14 +131,16 @@ Result<PositiveParams> measure_positive(PakrawReader& raw, const ScanInfo& info,
         }
     }
 
-    // Densities above base over every picture.
-    std::array<std::vector<std::uint64_t>, 3> hist;
-    for (auto& h : hist) {
-        h.assign(kBins, 0);
-    }
+    // Densities above base, per picture.
+    using Hist = std::array<std::vector<std::uint64_t>, 3>;
+    std::vector<Hist> per;
     for (const auto& f : split.frames) {
         if (f.kind != FrameKind::picture) {
             continue;
+        }
+        Hist& h = per.emplace_back();
+        for (auto& hc : h) {
+            hc.assign(kBins, 0);
         }
         for (std::size_t r = f.first; r < f.last && r < raw.rows(); r += 4) {
             if (auto rr = raw.read_row(r, row); !rr) {
@@ -145,8 +151,42 @@ Result<PositiveParams> measure_positive(PakrawReader& raw, const ScanInfo& info,
                     const double d = -std::log10(ff.t(c, p, row[3 * p + c]) / pp.base[c]);
                     const auto b = static_cast<std::size_t>(std::clamp(d / kBinWidth, 0.0,
                                                                        static_cast<double>(kBins - 1)));
-                    ++hist[c][b];
+                    ++h[c][b];
                 }
+            }
+        }
+    }
+    // The roll's densities pool the pictures, leaving out any whose
+    // high_percentile density lies more than kOutlierDensity above the
+    // pictures' median one: a fogged leader too thin for
+    // FrameKind::fogged (7922, silver B&W: leader 2.4..4.4 vs pictures
+    // 0.4..1.7 put white at 2.9, every picture's highlights at mid grey).
+    // Not for a slide: its densest pictures are its darkest. [INFERRED]
+    std::vector<double> high(per.size());
+    for (std::size_t i = 0; i < per.size(); ++i) {
+        for (std::size_t c = 0; c < 3; ++c) {
+            high[i] += percentile(per[i][c], opt.high_percentile) / 3.0;
+        }
+    }
+    double cut = std::numeric_limits<double>::infinity();
+    if (!pp.reversal && high.size() >= 3) {
+        auto sorted = high;
+        const auto mid_it = sorted.begin() + static_cast<std::ptrdiff_t>(sorted.size() / 2);
+        std::nth_element(sorted.begin(), mid_it, sorted.end());
+        cut = *mid_it + kOutlierDensity;
+    }
+    Hist hist;
+    for (auto& hc : hist) {
+        hc.assign(kBins, 0);
+    }
+    for (std::size_t i = 0; i < per.size(); ++i) {
+        if (high[i] > cut) {
+            ++pp.outliers;
+            continue;
+        }
+        for (std::size_t c = 0; c < 3; ++c) {
+            for (std::size_t b = 0; b < kBins; ++b) {
+                hist[c][b] += per[i][c][b];
             }
         }
     }

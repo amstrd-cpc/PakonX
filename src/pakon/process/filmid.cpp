@@ -297,6 +297,11 @@ FilmGuess detect_film(PakrawReader& raw, const ScanInfo& info, const FrameSplit&
         g.kind = g.ir_follow ? "c41-unmasked" : "";
     } else if (mask < kMask) {
         g.kind = colour ? "c41" : "bw-c41";
+    } else if (!g.ir_follow && (info.film == "bw-silver" || info.film == "c41-unmasked")) {
+        // Clear neutral base, no IR plane: the colour measure does not part
+        // silver from unmasked colour (silver 0.047..0.070 on 7922 / 7918 /
+        // 13212, C-41 0.057..0.070), so the kind chosen for the scan stands.
+        g.kind = info.film;
     } else {
         g.kind = colour ? "c41-unmasked" : "bw-silver";
     }

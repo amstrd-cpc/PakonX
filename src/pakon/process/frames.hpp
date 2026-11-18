@@ -72,6 +72,9 @@ struct ScanInfo {
     // The unit's EEPROM colour-negative matrix (unit.neg_matrix), when the
     // sidecar has it (scans from 2026-10-20 on).
     std::optional<std::array<double, 30>> neg_matrix;
+    // The film kind chosen for the scan (sidecar "film", scan/film.hpp
+    // names; empty in older sidecars).
+    std::string film;
     // Colour slide (sidecar "film": "e6", scan/film.hpp): a positive,
     // developed without inversion (positive.hpp).
     bool reversal{false};

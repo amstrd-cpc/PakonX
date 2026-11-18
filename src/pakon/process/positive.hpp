@@ -20,7 +20,9 @@
 //   x  = (D - Dmed_c) / S + m
 //        ONE slope S for all channels (the mean 0.1..99.9 % density span
 //        of the window's pictures; dye-layer contrasts are alike, a
-//        per-channel stretch skewed the colours), per-channel offsets
+//        per-channel stretch skewed the colours; a picture whose 99.9 %
+//        density is > 1.0 above the pictures' median, e.g. a thin
+//        fogged leader, is left out), per-channel offsets
 //        that align the channels' median densities (grey world over the
 //        whole window), m = the mean (median - 0.1 %) position;
 //   x += e_frame           per-frame exposure: the frame's 99.5 % x of
@@ -73,6 +75,7 @@ struct PositiveParams {
     double mid_x{0.5};               // m
     int line_shift{0};               // s: R from line - s, B from line + s
     std::size_t base_lines{0};       // gap lines the base came from
+    std::size_t outliers{0};         // pictures left out of the densities (far denser)
     double range_decades{2.2};
     bool per_frame_exposure{true};
     double max_exposure_shift{0.35};

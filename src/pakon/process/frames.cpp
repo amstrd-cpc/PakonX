@@ -40,7 +40,8 @@ Result<ScanInfo> scan_info_from_sidecar(const Json& s) {
     const auto& cal = s["geometry"]["calibration"];
     info.pixels = static_cast<std::size_t>(film["pixels"].number().value_or(0));
     info.ir = film["ir"].boolean().value_or(false);
-    info.reversal = s["film"].string() == std::optional<std::string>("e6");
+    info.film = s["film"].string().value_or("");
+    info.reversal = info.film == "e6";
     // Both windows share the resample: at Base 8 (3/4) the CCD distance
     // between the window starts shrinks with it (strip8: (70 - 6) x 3/4 =
     // 48; 1548 calibration vs 1500 film pixels, 2026-10-22).

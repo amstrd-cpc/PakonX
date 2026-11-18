@@ -902,9 +902,10 @@ int run_frames_command(const std::vector<std::string>& args, std::FILE* out, std
         pos = *pp;
         std::fprintf(out,
                      "positive: base R %.4f G %.4f B %.4f (%zu gap lines); density black..white "
-                     "R %.3f..%.3f G %.3f..%.3f B %.3f..%.3f\n",
+                     "R %.3f..%.3f G %.3f..%.3f B %.3f..%.3f; %zu far denser picture(s) left out\n",
                      pos->base[0], pos->base[1], pos->base[2], pos->base_lines, pos->d_low[0],
-                     pos->d_high[0], pos->d_low[1], pos->d_high[1], pos->d_low[2], pos->d_high[2]);
+                     pos->d_high[0], pos->d_low[1], pos->d_high[1], pos->d_low[2], pos->d_high[2],
+                     pos->outliers);
     }
     std::size_t n = 0;
     for (std::size_t i = 0; i < split.frames.size(); ++i) {

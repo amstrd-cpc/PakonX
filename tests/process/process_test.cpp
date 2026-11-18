@@ -257,6 +257,110 @@ PAKON_TEST(fogged_leader_and_blank_tail_are_not_pictures) {
     }
 }
 
+// A fogged leader too thin for FrameKind::fogged must not set the roll's
+// white: three pictures up to D 0.8 above base and one leader at D
+// 2.5..3.4 (7922, silver B&W, put white at 2.9 and the pictures at grey).
+PAKON_TEST(positive_leaves_a_far_denser_picture_out_of_the_roll_densities) {
+    constexpr std::size_t px = 10;
+    const auto path = temp_path("pakon_process_positive_leader.pakraw");
+    {
+        auto w = image::StreamRawWriter::open(path, 3 * px, {});
+        EXPECT(w.has_value());
+        if (!w) {
+            return;
+        }
+        std::vector<std::uint16_t> row(3 * px);
+        const auto lines = [&](int n, double d0) {
+            for (int r = 0; r < n; ++r) {
+                for (std::size_t p = 0; p < px; ++p) {
+                    const double d = d0 < 0 ? 0.0 : d0 + 0.1 * static_cast<double>(p);
+                    std::fill_n(row.begin() + static_cast<std::ptrdiff_t>(3 * p), 3,
+                                static_cast<std::uint16_t>(0.4 * std::pow(10.0, -d) * 60000));
+                }
+                EXPECT((*w)->append(row).has_value());
+            }
+        };
+        lines(100, -1);  // 0..99: bare base
+        lines(100, 2.5); // 100..199: the leader
+        lines(300, 0.0); // 200..499: three pictures
+        EXPECT((*w)->finish().has_value());
+    }
+    auto raw = PakrawReader::open(path);
+    EXPECT(raw.has_value());
+    if (!raw) {
+        return;
+    }
+    ScanInfo info = info_for_pitch(100, 0, std::nullopt);
+    info.pixels = px;
+    for (std::size_t c = 0; c < 3; ++c) {
+        info.dark[c].assign(px, 0.0);
+        info.white[c].assign(px, 60000.0);
+        info.calibration_on_time[c] = 0.5;
+        info.film_on_time[c] = 0.5;
+    }
+    FrameSplit split;
+    split.gaps.push_back({0, 100});
+    for (std::size_t f = 100; f < 500; f += 100) {
+        split.frames.push_back({f, f + 100, Placement::nice, FrameKind::picture});
+    }
+    auto pp = measure_positive(**raw, info, split, {});
+    EXPECT(pp.has_value());
+    if (!pp) {
+        return;
+    }
+    EXPECT(pp->outliers == 1);
+    EXPECT(pp->d_high[1] < 1.0);
+}
+
+// A clear neutral base without an IR plane: the colour measure cannot
+// part silver from unmasked colour, so the film chosen for the scan stands
+// (7922, silver B&W scanned as bw-silver, read as c41-unmasked).
+PAKON_TEST(film_detection_keeps_the_scanned_kind_when_the_base_cannot_tell) {
+    constexpr std::size_t px = 160;
+    const auto path = temp_path("pakon_process_filmid_clear.pakraw");
+    {
+        auto w = image::StreamRawWriter::open(path, 3 * px, {});
+        EXPECT(w.has_value());
+        if (!w) {
+            return;
+        }
+        std::vector<std::uint16_t> row(3 * px);
+        for (std::size_t r = 0; r < 400; ++r) {
+            for (std::size_t p = 0; p < px; ++p) {
+                for (std::size_t c = 0; c < 3; ++c) {
+                    // Gap 0..99 bare base; then channels that part (colour well over 0.03).
+                    const double d = r < 100 ? 0.0 : 0.3 * static_cast<double>((p / 16 + 2 * c + r / 16) % 3);
+                    row[3 * p + c] = static_cast<std::uint16_t>(0.4 * std::pow(10.0, -d) * 60000);
+                }
+            }
+            EXPECT((*w)->append(row).has_value());
+        }
+        EXPECT((*w)->finish().has_value());
+    }
+    auto raw = PakrawReader::open(path);
+    EXPECT(raw.has_value());
+    if (!raw) {
+        return;
+    }
+    ScanInfo info = info_for_pitch(100, 0, std::nullopt);
+    info.pixels = px;
+    for (std::size_t c = 0; c < 3; ++c) {
+        info.dark[c].assign(px, 0.0);
+        info.white[c].assign(px, 60000.0);
+        info.calibration_on_time[c] = 0.5;
+        info.film_on_time[c] = 0.5;
+    }
+    FrameSplit split;
+    split.pitch = 100;
+    split.gaps.push_back({0, 100});
+    split.frames.push_back({100, 400, Placement::nice, FrameKind::picture});
+    EXPECT(detect_film(**raw, info, split).kind == "c41-unmasked");
+    info.film = "bw-silver";
+    EXPECT(detect_film(**raw, info, split).kind == "bw-silver");
+    info.film = "c41";
+    EXPECT(detect_film(**raw, info, split).kind == "c41-unmasked");
+}
+
 // Positive on a tiny synthetic window: flat field, base from the gap,
 // denser negative -> brighter positive, base -> black, and the vertical
 // flip of the CCD pixel axis.
