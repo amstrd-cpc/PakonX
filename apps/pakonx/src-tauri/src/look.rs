@@ -82,20 +82,43 @@ fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
 /// which an installed app (Program Files) may not write. Copied again
 /// when the bundled DLL or PakonX's version changes.
 fn staged_install(app: &tauri::AppHandle) -> Option<PathBuf> {
-    let from = bundled(app)?.join("install");
+    stage(app, "install", "oem-install", EMPTY_DIRS)
+}
+
+/// Copies the bundle's oem/`sub` (a PakonIMAu.dll folder) to <app
+/// data>/`to` once, again when the DLL or PakonX's version changes, and
+/// recreates the empty folders the DLL needs.
+fn stage(app: &tauri::AppHandle, sub: &str, to: &str, empty: &[&str]) -> Option<PathBuf> {
+    let from = bundled(app)?.join(sub);
     let dll = std::fs::metadata(from.join("PakonIMAu.dll")).ok()?;
-    let to = crate::boot::plain_path(app.path().app_local_data_dir().ok()?.join("oem-install"));
-    let stamp = format!("{} {}", env!("CARGO_PKG_VERSION"), dll.len());
+    let to = crate::boot::plain_path(app.path().app_local_data_dir().ok()?.join(to));
+    stage_dir(&from, &to, &format!("{} {}", env!("CARGO_PKG_VERSION"), dll.len()), empty)
+}
+
+/// `from` copied to `to` unless `to` already holds a copy with `stamp`
+/// (then left as it is), and the `empty` folders made inside it.
+fn stage_dir(from: &Path, to: &Path, stamp: &str, empty: &[&str]) -> Option<PathBuf> {
     let marker = to.join(".pakonx-copy");
-    if std::fs::read_to_string(&marker).ok().as_deref() != Some(stamp.as_str()) {
-        let _ = std::fs::remove_dir_all(&to);
-        copy_tree(&from, &to).ok()?;
-        std::fs::write(&marker, &stamp).ok()?;
+    if std::fs::read_to_string(&marker).ok().as_deref() != Some(stamp) {
+        let _ = std::fs::remove_dir_all(to);
+        copy_tree(from, to).ok()?;
+        std::fs::write(&marker, stamp).ok()?;
     }
-    for d in EMPTY_DIRS {
+    for d in empty {
         std::fs::create_dir_all(to.join(d)).ok()?;
     }
-    Some(to)
+    Some(to.to_path_buf())
+}
+
+/// The bundled PSI 2.4 DLL folder (oem/psi24), staged as oem-psi24; its
+/// DLL writes Logs\ in its own folder (PIBegin -3 without it).
+fn staged_psi24(app: &tauri::AppHandle) -> Option<PathBuf> {
+    stage(app, "psi24", "oem-psi24", &["Logs"])
+}
+
+/// The bundle's KCDFS folder (oem/kcdfs), for C:\KCDFS\.
+fn bundled_kcdfs(app: &tauri::AppHandle) -> Option<PathBuf> {
+    bundled(app).map(|d| d.join("kcdfs")).filter(|d| d.join("kcdfs.su").is_file())
 }
 
 /// The OEM and capture folders to use: the user's when set and holding
@@ -119,6 +142,16 @@ pub struct Bundled {
     oem: Option<String>,
     capture: Option<String>,
     host: bool,
+    /// PakonX's own PSI 2.4 folder (the bundled oem/psi24, else
+    /// <app data>/psi24) when it holds the DLL.
+    psi24: Option<String>,
+    /// Which of the two `psi24` is: "bundled" or "appdata".
+    psi24_source: Option<&'static str>,
+    /// The PSI 2.4 look can find KCDFS: C:\KCDFS\ holds it, or the
+    /// installer carries it (oem/kcdfs, copied there on first use).
+    kcdfs: bool,
+    /// C:\KCDFS\ itself holds it already.
+    kcdfs_present: bool,
 }
 
 /// What the app carries for the OEM look, for the settings panel.
@@ -126,7 +159,17 @@ pub struct Bundled {
 pub fn bundled_oem(app: tauri::AppHandle) -> Bundled {
     let b = bundled(&app);
     let sub = |s: &str, need: &str| b.as_ref().map(|d| d.join(s)).filter(|d| d.join(need).is_file()).map(|d| d.display().to_string());
-    Bundled { oem: sub("install", "PakonIMAu.dll"), capture: sub("capture", "settings.bin"), host: locate_host(&app).is_some() }
+    let psi24 = psi24_folder(&app, "", false);
+    let kcdfs_present = kcdfs_present();
+    Bundled {
+        oem: sub("install", "PakonIMAu.dll"),
+        capture: sub("capture", "settings.bin"),
+        host: locate_host(&app).is_some(),
+        psi24: psi24.as_ref().map(|(p, _)| p.display().to_string()),
+        psi24_source: psi24.map(|(_, s)| if s == Psi24Source::Bundled { "bundled" } else { "appdata" }),
+        kcdfs: kcdfs_present || bundled_kcdfs(&app).is_some(),
+        kcdfs_present,
+    }
 }
 
 /// The user's OEM inputs, checked: the OEM install copy (PakonIMAu.dll),
@@ -137,9 +180,17 @@ pub struct LookInputs {
     capture: PathBuf,
     eeprom: Option<PathBuf>,
     host: PathBuf,
+    /// PSI 2.4 look (`frames --psi24-look`): `oem` is the PSI 2.4 folder and
+    /// there is no capture folder.
+    psi24: bool,
 }
 
 fn look_inputs(oem: &str, capture: &str, eeprom: Option<&str>, host: Option<PathBuf>) -> Result<LookInputs, String> {
+    checked_inputs(oem, Some(capture), eeprom, host)
+}
+
+/// `capture` None: the PSI 2.4 look, which has no capture folder.
+fn checked_inputs(oem: &str, capture: Option<&str>, eeprom: Option<&str>, host: Option<PathBuf>) -> Result<LookInputs, String> {
     let dir = |s: &str, need: &str, what: &str| -> Result<PathBuf, String> {
         let p = PathBuf::from(s);
         if s.starts_with('-') || !p.is_absolute() || !p.join(need).is_file() {
@@ -148,7 +199,11 @@ fn look_inputs(oem: &str, capture: &str, eeprom: Option<&str>, host: Option<Path
         Ok(p)
     };
     let oem = dir(oem, "PakonIMAu.dll", "OEM folder")?;
-    let capture = dir(capture, "settings.bin", "Capture folder")?;
+    let psi24 = capture.is_none();
+    let capture = match capture {
+        Some(c) => dir(c, "settings.bin", "Capture folder")?,
+        None => oem.clone(),
+    };
     let eeprom = match eeprom.filter(|s| !s.is_empty()) {
         Some(s) if !s.starts_with('-') && Path::new(s).is_absolute() && Path::new(s).is_file() => Some(PathBuf::from(s)),
         Some(s) => return Err(format!("EEPROM dump: {s} is not a file")),
@@ -157,7 +212,102 @@ fn look_inputs(oem: &str, capture: &str, eeprom: Option<&str>, host: Option<Path
     let host = host.ok_or(
         "oem_host.exe not found: put it in src-tauri/oem/ (bundled), or beside pakon-cli, or set PAKON_OEM_HOST",
     )?;
-    Ok(LookInputs { oem, capture, eeprom, host })
+    Ok(LookInputs { oem, capture, eeprom, host, psi24 })
+}
+
+/// Where the PSI 2.4 folder in use comes from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Psi24Source {
+    /// The folder chosen in Settings.
+    Chosen,
+    /// The installer's oem/psi24.
+    Bundled,
+    /// A copy of the user's own in <app data>/psi24.
+    AppData,
+}
+
+/// The PSI 2.4 folder by precedence: the one chosen in Settings when it
+/// holds the DLL, else the bundled oem/psi24 (so a newer installer always
+/// wins over an old copy), else <app data>/psi24.
+fn pick_psi24_folder(given: &str, bundle: Option<&Path>, own: Option<&Path>) -> Option<(PathBuf, Psi24Source)> {
+    let has = |p: &Path| p.join("PakonIMAu.dll").is_file();
+    let g = Path::new(given);
+    if !given.is_empty() && !given.starts_with('-') && g.is_absolute() && has(g) {
+        return Some((g.to_path_buf(), Psi24Source::Chosen));
+    }
+    if let Some(b) = bundle.filter(|b| has(b)) {
+        return Some((b.to_path_buf(), Psi24Source::Bundled));
+    }
+    own.filter(|o| has(o)).map(|o| (o.to_path_buf(), Psi24Source::AppData))
+}
+
+/// `pick_psi24_folder` on this install. `stage`: the bundle is staged
+/// (copied to <app data>/oem-psi24) and that copy returned; without it the
+/// bundle is only looked at (the Settings panel).
+fn psi24_folder(app: &tauri::AppHandle, given: &str, stage: bool) -> Option<(PathBuf, Psi24Source)> {
+    let own = app.path().app_local_data_dir().ok().map(|d| crate::boot::plain_path(d.join("psi24")));
+    let bundle = bundled(app).map(|d| d.join("psi24"));
+    let (dir, source) = pick_psi24_folder(given, bundle.as_deref(), own.as_deref())?;
+    if source == Psi24Source::Bundled && stage {
+        return staged_psi24(app)
+            .map(|s| (s, source))
+            .or_else(|| pick_psi24_folder("", None, own.as_deref()));
+    }
+    Some((dir, source))
+}
+
+/// Where PakonIMAu.dll 2.4 reads KCDFS from, by fixed path.
+const KCDFS_DIR: &str = r"C:\KCDFS";
+
+/// The KCDFS folder PakonIMAu.dll 2.4 opens by fixed path (frames
+/// --psi24-look checks the same file).
+fn kcdfs_present() -> bool {
+    kcdfs_in(Path::new(KCDFS_DIR))
+}
+
+fn kcdfs_in(dir: &Path) -> bool {
+    dir.join("kcdfs.su").is_file()
+}
+
+/// C:\KCDFS\ for the PSI 2.4 DLL, from the installer's oem/kcdfs when it
+/// is missing (`ensure_kcdfs_at`). Without a bundle nothing happens and
+/// pakon-cli names the missing folder.
+fn ensure_kcdfs(app: &tauri::AppHandle) -> Result<(), String> {
+    ensure_kcdfs_at(bundled_kcdfs(app).as_deref(), Path::new(KCDFS_DIR))
+}
+
+/// `target` from `bundle` when `target` has no kcdfs.su: copied to a
+/// temporary folder of its own beside `target` (unique per call, removed
+/// either way), then renamed, so a failed copy leaves no half folder. An
+/// existing `target` is never written: the rename fails onto it, which is
+/// fine when another look created it meanwhile (kcdfs.su now there) and an
+/// error otherwise (an empty or partial folder of the user's).
+fn ensure_kcdfs_at(bundle: Option<&Path>, target: &Path) -> Result<(), String> {
+    static CALL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    if kcdfs_in(target) {
+        return Ok(());
+    }
+    let Some(from) = bundle.filter(|b| kcdfs_in(b)) else {
+        return Ok(());
+    };
+    let n = CALL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = target.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = target.with_file_name(format!("{name}.pakonx-tmp.{}.{n}", std::process::id()));
+    let copied = copy_tree(from, &tmp).and_then(|_| std::fs::rename(&tmp, target));
+    let _ = std::fs::remove_dir_all(&tmp);
+    match copied {
+        Ok(()) => Ok(()),
+        Err(_) if kcdfs_in(target) => Ok(()),
+        Err(e) => Err(format!("{} could not be created ({e}): copy the KCDFS folder there by hand", target.display())),
+    }
+}
+
+fn psi24_inputs(app: &tauri::AppHandle, folder: &str, eeprom: Option<&str>) -> Result<LookInputs, String> {
+    let (oem, _) = psi24_folder(app, folder, true).ok_or_else(|| {
+        "PSI 2.4 folder: no PakonIMAu.dll. Choose the folder in Settings, Development (the PSI 2.4 kit's DLL folder).".to_string()
+    })?;
+    ensure_kcdfs(app)?;
+    checked_inputs(&oem.display().to_string(), None, eeprom, locate_host(app))
 }
 
 /// The pakon-cli arguments for the look: fixed flags and checked paths.
@@ -165,16 +315,20 @@ pub fn look_args(prefix: &str, out_dir: &Path, i: &LookInputs, shift: i64, bw: b
     let mut a: Vec<String> = vec![
         "frames".into(),
         prefix.into(),
-        "--pakon-look".into(),
+        if i.psi24 { "--psi24-look" } else { "--pakon-look" }.into(),
         "--oem".into(),
         i.oem.display().to_string(),
-        "--capture".into(),
-        i.capture.display().to_string(),
+    ];
+    if !i.psi24 {
+        a.push("--capture".into());
+        a.push(i.capture.display().to_string());
+    }
+    a.extend([
         "--oem-host".into(),
         i.host.display().to_string(),
         "--out-dir".into(),
         out_dir.display().to_string(),
-    ];
+    ]);
     if let Some(e) = &i.eeprom {
         a.push("--eeprom".into());
         a.push(e.display().to_string());
@@ -224,21 +378,22 @@ async fn ensure_look_dir(app: &tauri::AppHandle, prefix: &str, i: &LookInputs, r
     // ICE joins the key only when on, so earlier caches stay valid.
     let ice = match crate::roll::roll_ice(prefix) { "off" => String::new(), k => format!("|{k}") };
     let ice = match crate::roll::roll_format(prefix) { "full" => ice, f => format!("{ice}|{f}") };
-    let key = crate::roll::fnv1a(&format!("{}|{}|{:?}|{shift}|{bw}{ice}", i.oem.display(), i.capture.display(), i.eeprom));
+    let key = crate::roll::fnv1a(&format!("{}{}|{}|{:?}|{shift}|{bw}{ice}", if i.psi24 { "psi24|" } else { "" }, i.oem.display(), i.capture.display(), i.eeprom));
     let dir = roll_cache(app, prefix, false)?.join(format!("look-{key:016x}{}", if raw_rgb { "-raw" } else { "" }));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let inputs = [raw, side, crate::cli::locate(), i.host.clone(), i.capture.join("settings.bin")];
+    let inputs = [raw, side, crate::cli::locate(), i.host.clone(), i.capture.join(if i.psi24 { "PakonIMAu.dll" } else { "settings.bin" })];
     let looks = dir.join(format!("{name}.look"));
     let rgb_present = |frames: &Value| {
         frames.get("frames").and_then(Value::as_array).into_iter().flatten().all(|f| {
             f.get("picture").and_then(Value::as_u64).map_or(true, |n| looks.join(format!("look{n:02}.rgb")).is_file())
         })
     };
+    let what = if i.psi24 { "PSI 2.4 look" } else { "OEM look" };
     if let Some(frames) = cached_look(&dir, &name, &inputs).filter(|f| !raw_rgb || rgb_present(f)) {
-        return Ok(OemLook { dir: looks.display().to_string(), frames, log: "OEM look from the cache.".into(), cached: true });
+        return Ok(OemLook { dir: looks.display().to_string(), frames, log: format!("{what} from the cache."), cached: true });
     }
     let log = run_frames(app, "look", look_args(prefix, &dir, i, shift, bw, raw_rgb), None).await?;
-    let frames = cached_look(&dir, &name, &[]).ok_or_else(|| format!("the OEM look did not write every picture\n{log}"))?;
+    let frames = cached_look(&dir, &name, &[]).ok_or_else(|| format!("the {what} did not write every picture\n{log}"))?;
     Ok(OemLook { dir: looks.display().to_string(), frames, log, cached: false })
 }
 
@@ -247,9 +402,14 @@ async fn ensure_look(app: &tauri::AppHandle, prefix: &str, i: &LookInputs) -> Re
 }
 
 #[tauri::command]
-pub async fn open_look(app: tauri::AppHandle, prefix: String, oem: String, capture: String, eeprom: Option<String>) -> Result<OemLook, String> {
-    let (oem, capture) = folders(&app, &oem, &capture);
-    let i = look_inputs(&oem, &capture, eeprom.as_deref(), locate_host(&app))?;
+pub async fn open_look(app: tauri::AppHandle, prefix: String, oem: String, capture: String, eeprom: Option<String>, psi24: Option<String>) -> Result<OemLook, String> {
+    let i = match psi24 {
+        Some(folder) => psi24_inputs(&app, &folder, eeprom.as_deref())?,
+        None => {
+            let (oem, capture) = folders(&app, &oem, &capture);
+            look_inputs(&oem, &capture, eeprom.as_deref(), locate_host(&app))?
+        }
+    };
     ensure_look(&app, &prefix, &i).await
 }
 
@@ -385,6 +545,7 @@ pub async fn save_look(
     tail_first: bool,
     format: Option<String>,
     quality: Option<u8>,
+    psi24: Option<String>,
 ) -> Result<crate::roll::Saved, String> {
     let tiff = match format.as_deref().unwrap_or("jpeg") {
         "jpeg" => false,
@@ -395,8 +556,13 @@ pub async fn save_look(
     if !(1..=100).contains(&quality) {
         return Err(format!("JPEG quality {quality}: wants 1..100"));
     }
-    let (oem, capture) = folders(&app, &oem, &capture);
-    let i = look_inputs(&oem, &capture, eeprom.as_deref(), locate_host(&app))?;
+    let i = match psi24 {
+        Some(folder) => psi24_inputs(&app, &folder, eeprom.as_deref())?,
+        None => {
+            let (oem, capture) = folders(&app, &oem, &capture);
+            look_inputs(&oem, &capture, eeprom.as_deref(), locate_host(&app))?
+        }
+    };
     let naming = name.as_deref().map(|base| Naming { base, start, digits });
     if let Some(n) = &naming {
         check_naming(n)?;
@@ -486,6 +652,92 @@ pub fn oem_full_picture(app: tauri::AppHandle, dir: String, picture: u32, rotate
 mod tests {
     use super::*;
 
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("pakonx-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn leftover_tmp(dir: &Path) -> bool {
+        std::fs::read_dir(dir).unwrap().flatten().any(|e| e.file_name().to_string_lossy().contains(".pakonx-tmp"))
+    }
+
+    #[test]
+    fn a_bundle_is_staged_once_per_stamp_with_its_empty_folders() {
+        let d = scratch("stage");
+        let (from, to) = (d.join("psi24"), d.join("oem-psi24"));
+        std::fs::create_dir_all(from.join("Config")).unwrap();
+        std::fs::write(from.join("PakonIMAu.dll"), b"dll").unwrap();
+        std::fs::write(from.join("Config/cc.txt"), b"cc").unwrap();
+        assert_eq!(stage_dir(&from, &to, "1 3", &["Logs"]), Some(to.clone()));
+        assert_eq!(std::fs::read(to.join("Config/cc.txt")).unwrap(), b"cc");
+        assert!(to.join("Logs").is_dir());
+        // Same stamp: left as it is (a changed file stays changed).
+        std::fs::write(to.join("PakonIMAu.dll"), b"edited").unwrap();
+        std::fs::remove_dir(to.join("Logs")).unwrap();
+        stage_dir(&from, &to, "1 3", &["Logs"]).unwrap();
+        assert_eq!(std::fs::read(to.join("PakonIMAu.dll")).unwrap(), b"edited");
+        assert!(to.join("Logs").is_dir(), "the empty folders are made every time");
+        // A new stamp (PakonX version or DLL): copied again.
+        stage_dir(&from, &to, "2 3", &["Logs"]).unwrap();
+        assert_eq!(std::fs::read(to.join("PakonIMAu.dll")).unwrap(), b"dll");
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn kcdfs_is_copied_only_where_it_is_missing_and_leaves_no_temporary_folder() {
+        let d = scratch("kcdfs");
+        let bundle = d.join("bundle");
+        std::fs::create_dir_all(bundle.join("sub")).unwrap();
+        std::fs::write(bundle.join("kcdfs.su"), b"bundled").unwrap();
+        std::fs::write(bundle.join("sub/a.bin"), b"a").unwrap();
+        // Missing: copied, temporary folder gone.
+        let target = d.join("KCDFS");
+        ensure_kcdfs_at(Some(&bundle), &target).unwrap();
+        assert_eq!(std::fs::read(target.join("sub/a.bin")).unwrap(), b"a");
+        assert!(!leftover_tmp(&d));
+        // Present (another look's copy, or the user's own): never written.
+        std::fs::write(target.join("kcdfs.su"), b"users").unwrap();
+        ensure_kcdfs_at(Some(&bundle), &target).unwrap();
+        assert_eq!(std::fs::read(target.join("kcdfs.su")).unwrap(), b"users");
+        // A partial folder of the user's (no kcdfs.su): left alone, an error, no temporary folder.
+        let partial = d.join("PARTIAL");
+        std::fs::create_dir_all(&partial).unwrap();
+        std::fs::write(partial.join("other.txt"), b"keep").unwrap();
+        let e = ensure_kcdfs_at(Some(&bundle), &partial).unwrap_err();
+        assert!(e.contains("copy the KCDFS folder there by hand"), "{e}");
+        assert_eq!(std::fs::read(partial.join("other.txt")).unwrap(), b"keep");
+        assert!(!partial.join("kcdfs.su").exists());
+        assert!(!leftover_tmp(&d));
+        // No bundle: nothing happens (pakon-cli names the missing folder).
+        ensure_kcdfs_at(None, &d.join("NONE")).unwrap();
+        assert!(!d.join("NONE").exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn the_psi24_folder_is_the_chosen_one_then_the_bundle_then_app_data() {
+        let d = scratch("psi24pick");
+        let (chosen, bundle, own, stale) = (d.join("chosen"), d.join("bundle"), d.join("own"), d.join("stale"));
+        for p in [&chosen, &bundle, &own, &stale] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        for p in [&chosen, &bundle, &own] {
+            std::fs::write(p.join("PakonIMAu.dll"), b"x").unwrap();
+        }
+        let s = |p: &Path| p.display().to_string();
+        let pick = |g: &str, b: Option<&Path>, o: Option<&Path>| pick_psi24_folder(g, b, o);
+        assert_eq!(pick(&s(&chosen), Some(&bundle), Some(&own)), Some((chosen.clone(), Psi24Source::Chosen)));
+        // A stale or odd choice falls back, the bundle before an old app data copy.
+        assert_eq!(pick(&s(&stale), Some(&bundle), Some(&own)), Some((bundle.clone(), Psi24Source::Bundled)));
+        assert_eq!(pick("", Some(&bundle), Some(&own)), Some((bundle.clone(), Psi24Source::Bundled)));
+        assert_eq!(pick("-x", Some(&stale), Some(&own)), Some((own.clone(), Psi24Source::AppData)));
+        assert_eq!(pick("relative", None, Some(&own)), Some((own.clone(), Psi24Source::AppData)));
+        assert_eq!(pick("", Some(&stale), Some(&stale)), None);
+        std::fs::remove_dir_all(&d).ok();
+    }
+
     #[test]
     fn the_look_runs_with_checked_paths_and_a_located_host_only() {
         let dir = std::env::temp_dir().join(format!("pakonx-look-{}", std::process::id()));
@@ -505,6 +757,13 @@ mod tests {
         let a = look_args("C:/scans/r", Path::new("C:/cache/l"), &i, 0, false, false);
         assert_eq!(&a[..3], ["frames", "C:/scans/r", "--pakon-look"]);
         assert!(!a.iter().any(|x| x.contains("live") || x == "--eeprom"));
+        assert!(a.iter().any(|x| x == "--capture"));
+        // The PSI 2.4 look: its own flag and folder, no capture folder.
+        let p = checked_inputs(&s(&oem), None, None, Some(dir.join("oem_host.exe"))).unwrap();
+        assert!(p.psi24, "no settings.bin needed");
+        let a = look_args("C:/scans/r", Path::new("C:/cache/l"), &p, 0, false, false);
+        assert_eq!(&a[..3], ["frames", "C:/scans/r", "--psi24-look"]);
+        assert!(!a.iter().any(|x| x == "--capture" || x == "--pakon-look" || x.contains("live")));
         std::fs::remove_dir_all(&dir).ok();
     }
 

@@ -109,4 +109,40 @@ std::string look_script(std::size_t frames, const std::string& work, const std::
 // PISaveFilePlanar_8 compresses) as `work`/lookNN.rgb, for saving the OEM
 // look as TIFF or at another JPEG quality without a second JPEG loss.
 
+// --- PSI 2.4 look (KCDFS + EnhancedBlackPrinting) -------------------------
+// The PSI 2.4 PakonIMAu.dll has no Ansel exports: the roll balance is
+// KCDFS (PIKcdfsStartNewRoll / AddThumbNail / ChainLoop), which yields the
+// roll's 3 x 4096 u16 SCP LUT and per-picture R/G/B shifts, and
+// PIColorSceneBalanceColNegPlanar renders each picture (the C-41 EBP
+// branch) into a separate 8-bit planar RGB buffer. The call sequence, the
+// descriptors and the shift flag come from notes of the open-pakon RE and
+// our own runs of 2026-11-26 [VM-less Win10 run of the kit's frame 10:
+// kit shifts 708/373/-15 -> MAE 2.72 vs the OEM's TIFF; shifts from
+// ChainLoop on one repeated thumbnail 698/338/-67 -> MAE 4.69]:
+//   thumbnail desc  {u16 planar data*, _, width @+8, height @+0xc};
+//   render desc     {in*, out*, w @+8, h @+0xc, adjust flag @+0x10 (the
+//                    shifts at +0x14/+0x18/+0x1c are used only when it is
+//                    non-zero), flags @+0x44 = 1 (EBP), notc41 @+0x6c = 0,
+//                    LUT plane pointers @+0x60/+0x64/+0x68}.
+// The picture goes in rotated to the PSI 2.4 orientation (2000 x 3000 ->
+// 3000 x 2000), 90 degrees counter-clockwise [VERIFIED: hardware scan,
+// 2026-11-26: the same roll through the Ansel look matches unturned,
+// docs/OEM_RE.md §13.4a]. Only bases whose OEM frame is a pure
+// rotation of the output (Base 8, Base 16) are supported.
+
+// Rotates 3 planes of width x height by 90 degrees counter-clockwise
+// (out width = height, out height = width) and clamps to 0..4095, the RPD
+// range KCDFS indexes; `clamped` counts the samples cut.
+std::vector<std::uint16_t> psi24_rotate(const LookPlanes& p, std::size_t& clamped);
+
+// The oem_host script: the roll analysis over `frames` thumbnails
+// (work/thumbNN.raw, dmin as in look_dmin) and, for each picture in `only`
+// (1-based; all when empty), work/psiNN.raw (psi24_rotate output,
+// out_width x out_height) -> work/look NN .rgb (8-bit planar RGB).
+// PIKcdfsChainLoop runs as (1, 0): its pref_flag makes no difference
+// (byte-identical on a real roll, docs/OEM_RE.md §13.4a).
+std::string psi24_script(std::size_t frames, const std::string& work, std::size_t out_width,
+                         std::size_t out_height, const std::array<std::uint16_t, 3>& dmin,
+                         std::span<const std::size_t> only = {});
+
 } // namespace pakon::process

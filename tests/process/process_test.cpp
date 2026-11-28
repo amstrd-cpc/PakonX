@@ -866,6 +866,53 @@ PAKON_TEST(a_look_script_share_develops_its_pictures_after_the_whole_roll) {
            look_script(4, "w", "c", *look_geometry("base8"), {600, 800, 1100}, {39, 1}, {}));
 }
 
+PAKON_TEST(psi24_script_runs_the_kcdfs_roll_then_renders_each_picture) {
+    const auto s = psi24_script(3, "C:/w", 3000, 2000, {470, 804, 1136});
+    const auto at = [&](const char* needle) { return s.find(needle); };
+    EXPECT(at("call PIKcdfsStartNewRoll @lut 1d6 324 470") != std::string::npos);
+    // Every thumbnail is added before the chain loop, the shifts read after it.
+    EXPECT(at("call PIKcdfsAddThumbNail @td3") < at("call PIKcdfsChainLoop 1 0"));
+    EXPECT(at("call PIKcdfsChainLoop 1 0") < at("callret rd 0x14 PIKcdfsGetShift_R 0"));
+    EXPECT(at("callret rd 0x18 PIKcdfsGetShift_G 0") != std::string::npos);
+    EXPECT(at("callret rd 0x1c PIKcdfsGetShift_B 2") != std::string::npos); // third picture, index 2
+    // Thumbnail descriptor: width at +8, height at +0xc (hex offsets: bare 'c' parses as 0).
+    EXPECT(at("poke td1 0x8 fa") != std::string::npos && at("poke td1 0xc 177") != std::string::npos);
+    // Render descriptor: adjust flag (shifts are ignored without it), EBP flag, LUT planes.
+    EXPECT(at("poke rd 0x10 1") != std::string::npos && at("poke rd 0x44 1") != std::string::npos);
+    EXPECT(at("pokeref rd 0x64 lut 0x2000") != std::string::npos);
+    EXPECT(at("pokeref rd 0x68 lut 0x4000") != std::string::npos);
+    EXPECT(at("poke rd 0x8 bb8") != std::string::npos && at("poke rd 0xc 7d0") != std::string::npos);
+    EXPECT(at("callret rd 0x1c PIKcdfsGetShift_B 0") < at("call PIColorSceneBalanceColNegPlanar @rd"));
+    EXPECT(at("save out 0x112a880 \"C:/w/look01.rgb\"") != std::string::npos);
+    // A share renders its pictures only, after the whole roll's analysis.
+    const std::vector<std::size_t> share{2};
+    const auto one = psi24_script(3, "C:/w", 3000, 2000, {470, 804, 1136}, share);
+    EXPECT(one.find("look02.rgb") != std::string::npos && one.find("look01.rgb") == std::string::npos);
+    EXPECT(one.find("call PIKcdfsAddThumbNail @td3") != std::string::npos);
+    EXPECT(one.find("PIKcdfsGetShift_R 1") != std::string::npos);
+}
+
+PAKON_TEST(psi24_rotate_turns_the_frame_counter_clockwise_and_clamps_to_12_bits) {
+    LookPlanes p;
+    p.width = 3;
+    p.height = 2;
+    // rows: 0 1 2 / 3 4 9999
+    for (auto& pl : p.plane) {
+        pl = {0, 1, 2, 3, 4, 9999};
+    }
+    std::size_t clamped = 0;
+    const auto out = psi24_rotate(p, clamped);
+    EXPECT_EQ(out.size(), 3u * 6u);
+    // 2 wide x 3 high: first row = the old last column, top to bottom
+    EXPECT_EQ(out[0], 2u);
+    EXPECT_EQ(out[1], 4095u); // 9999 clamped
+    EXPECT_EQ(out[2], 1u);
+    EXPECT_EQ(out[3], 4u);
+    EXPECT_EQ(out[4], 0u);
+    EXPECT_EQ(out[5], 3u);
+    EXPECT_EQ(clamped, 3u); // one sample per plane
+}
+
 PAKON_TEST(look_script_follows_tlbs_call_sequence) {
     const auto s = look_script(2, "C:/w", "C:/cap dir", *look_geometry("base8"), {607, 876, 1111},
                                {39, 1});

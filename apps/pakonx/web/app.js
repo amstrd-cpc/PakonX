@@ -52,13 +52,13 @@
     savePresets: function (presets) { return tauri.core.invoke('save_presets', { presets: presets }); },
     pickFile: function (start) { return tauri.dialog.open({ multiple: false, defaultPath: start || undefined }); },
     openLook: function (prefix, o) {
-      return tauri.core.invoke('open_look', { prefix: prefix, oem: o.oem, capture: o.capture, eeprom: o.eeprom || null });
+      return tauri.core.invoke('open_look', { prefix: prefix, oem: o.oem, capture: o.capture, eeprom: o.eeprom || null, psi24: o.psi24 == null ? null : o.psi24 });
     },
     saveLook: function (prefix, o, pictures, dest, opts) {
       return tauri.core.invoke('save_look', { prefix: prefix, oem: o.oem, capture: o.capture, eeprom: o.eeprom || null,
                                               pictures: pictures, dest: dest, dxNames: opts.dxNames,
                                               name: opts.name, start: opts.start, digits: opts.digits, tailFirst: opts.tailFirst,
-                                              format: opts.format, quality: opts.quality });
+                                              format: opts.format, quality: opts.quality, psi24: o.psi24 == null ? null : o.psi24 });
     },
     saveAdjust: function (prefix, pictures, oemLooks) {
       return tauri.core.invoke('save_adjust', { prefix: prefix, pictures: pictures, oem: oemLooks });
@@ -120,7 +120,7 @@
     saveFilm: function () { return Promise.resolve(); },
     onProgress: function () {},
     initScanner: function () { return Promise.reject('Not running inside PakonX: the scanner is not initialized.'); },
-    bundledOem: function () { return Promise.resolve({ oem: null, capture: null, host: false }); },
+    bundledOem: function () { return Promise.resolve({ oem: null, capture: null, host: false, psi24: null, psi24_source: null, kcdfs: false, kcdfs_present: false }); },
     onInitStage: function () {},
     onScanChecked: function () {},
     startScan: function () { return Promise.reject('Scanning needs PakonX: start it with `npm run dev`.'); },
@@ -141,7 +141,7 @@
   var state = {
     scanner: 'Not checked', tone: 'neutral', model: '—', version: '—',
     folder: null, rolls: [], roll: null, loose: null, saved: null, marked: [], looks: {},
-    dev: 'pakonx', oemLook: null, oemLooks: {}, pictures: [], selected: -1, busy: false, tailFirst: false,
+    dev: 'pakonx', psi24: false, oemLook: null, oemLooks: {}, pictures: [], selected: -1, busy: false, tailFirst: false,
     // checking: a scanner command or start-up runs; scanning: a scan (its checks, then the film pass) runs.
     checking: false, scanning: false
   };
@@ -592,7 +592,7 @@
   var setDevelop = settingsSection('Development');
   var openWithRow = el('label', 'row caption');
   var openWithSelect = el('select', 'field');
-  [['oem', 'OEM Pakon look'], ['pakonx', 'PakonX look (adjustable)']].forEach(function (o) {
+  [['oem', 'OEM Pakon look'], ['psi24', 'PSI 2.4 look'], ['pakonx', 'PakonX look (adjustable)']].forEach(function (o) {
     var opt = el('option', null, o[1]);
     opt.value = o[0];
     openWithSelect.append(opt);
@@ -602,9 +602,11 @@
     try { localStorage.setItem('pakonx.openWith', openWithSelect.value); } catch (e) {}
   });
   var settingsOem = el('div', 'settings__oem');
+  var settingsPsi24 = el('div', 'settings__oem');
   setDevelop.append(openWithRow,
     el('p', 'note caption savegroup__note', 'The other look is developed when you choose it under Develop with (Look panel).'),
-    el('h3', 'label', 'OEM look files'), settingsOem);
+    el('h3', 'label', 'OEM look files'), settingsOem,
+    el('h3', 'label', 'PSI 2.4 look'), settingsPsi24);
   var setAbout = settingsSection('About');
   var aboutFacts = el('dl', 'facts body');
   var aboutBy = el('p', 'body about__by', 'Built by Erik Muradian');
@@ -841,8 +843,10 @@
   // The OEM look is a 32-bit Windows DLL: macOS and Linux develop with PakonX only.
   api.platform().then(function (os) {
     if (os === 'windows') return;
-    var opt = devSelect.querySelector('option[value="oem"]');
-    if (opt) opt.remove();
+    ['oem', 'psi24'].forEach(function (v) {
+      var opt = devSelect.querySelector('option[value="' + v + '"]');
+      if (opt) opt.remove();
+    });
     settingsOem.parentNode.hidden = true;
     render();
   }).catch(function () {});
@@ -857,6 +861,41 @@
     P.Button({ label: 'Use bundled', onClick: function () { useBundledOem(); } }),
     P.Button({ label: 'How it works', onClick: function () { oemHelp.showModal(); } }));
   settingsOem.append(oemChip, oemFacts, oemActions);
+
+  // PSI 2.4 look: the PSI 2.4 PakonIMAu.dll (KCDFS roll balance + EBP render)
+  // from a folder of the user's own (the PSI 2.4 kit), Base 8 / Base 16 colour
+  // negatives. The installer may carry it (oem/psi24, and oem/kcdfs, which the
+  // app copies to C:\KCDFS on first use).
+  var psi24Dir = '';
+  try { psi24Dir = localStorage.getItem('pakonx.psi24') || ''; } catch (e) {}
+  var psi24Chip = el('div');
+  var psi24Note = el('p', 'note caption savegroup__note',
+    'Develops Base 8 and Base 16 colour negatives with the PSI 2.4 DLL: KCDFS balances the roll, then each picture is rendered. ' +
+    'PakonX uses the copy it carries when it has one; choose a folder to use another PSI 2.4 PakonIMAu.dll. The KCDFS files must be in C:\\KCDFS.');
+  var psi24Actions = el('div', 'actions');
+  psi24Actions.append(
+    P.Button({ label: 'PSI 2.4 folder', onClick: function () {
+      api.pickFolder(psi24Dir || state.folder).then(function (p) {
+        if (!p) return;
+        psi24Dir = p;
+        try { localStorage.setItem('pakonx.psi24', p); } catch (e) {}
+        state.oemLook = null;
+        render();
+      });
+    } }),
+    P.Button({ label: 'Use default', onClick: function () {
+      psi24Dir = '';
+      try { localStorage.removeItem('pakonx.psi24'); } catch (e) {}
+      state.oemLook = null;
+      render();
+    } }));
+  var psi24Facts = el('dl', 'facts body');
+  settingsPsi24.append(psi24Chip, psi24Facts, psi24Note, psi24Actions);
+  function psi24Ready() { return !!((psi24Dir || bundledOem.psi24) && (bundledOem.kcdfs || !tauri) && (bundledOem.host || !tauri)); }
+  // What the look runs with: the OEM files, plus the PSI 2.4 folder ('' = PakonX's own) when that look is on.
+  function lookOpts() { return Object.assign({}, oem, { psi24: state.psi24 ? psi24Dir : null }); }
+  function lookReady() { return state.psi24 ? psi24Ready() : oemReady(); }
+  function devValue() { return state.dev === 'oem' && state.psi24 ? 'psi24' : state.dev; }
 
   // How it works: what the OEM look uses and how to swap in other files.
   var oemHelp = el('dialog', 'helpdlg pk-root');
@@ -1101,7 +1140,7 @@
   lookGroup.append(el('legend', 'label', 'Look'));
   var devRow = el('label', 'row caption');
   var devSelect = el('select', 'field');
-  [['oem', 'OEM Pakon look'], ['pakonx', 'PakonX (adjustable)']].forEach(function (o) {
+  [['oem', 'OEM Pakon look'], ['psi24', 'PSI 2.4 look'], ['pakonx', 'PakonX (adjustable)']].forEach(function (o) {
     var opt = el('option', null, o[1]);
     opt.value = o[0];
     devSelect.append(opt);
@@ -1363,7 +1402,7 @@
   function openWith() {
     var v = null;
     try { v = localStorage.getItem('pakonx.openWith'); } catch (e) {}
-    return v === 'pakonx' ? 'pakonx' : 'oem';
+    return v === 'pakonx' || v === 'psi24' ? v : 'oem';
   }
   function openRoll(prefix) {
     if (state.busy) return;
@@ -1371,7 +1410,9 @@
     if (zoomAt) exitZoom();
     flushLook();
     state.tailFirst = storedTailFirst(prefix);
-    if (openWith() === 'oem' && oemReady() && tauri) openRollOem(prefix);
+    var ow = openWith();
+    state.psi24 = ow === 'psi24';
+    if ((ow === 'oem' || ow === 'psi24') && lookReady() && tauri) openRollOem(prefix);
     else openRollPakonx(prefix);
   }
   // A roll on the light table: the pictures listed by whichever look ran.
@@ -1399,19 +1440,21 @@
     }).catch(function (e) { write(String(e), 'err'); });
   }
   function openRollOem(prefix) {
-    setBusy('Developing (OEM look)', true);
-    write('> pakon-cli frames ' + prefix + ' --pakon-look', 'cmd');
-    Promise.all([api.rollInfo(prefix), api.openLook(prefix, oem)]).then(function (got) {
+    var psi = state.psi24;
+    setBusy(psi ? 'Developing (PSI 2.4 look)' : 'Developing (OEM look)', true);
+    write('> pakon-cli frames ' + prefix + (psi ? ' --psi24-look' : ' --pakon-look'), 'cmd');
+    Promise.all([api.rollInfo(prefix), api.openLook(prefix, lookOpts())]).then(function (got) {
       setBusy(null);
       var info = got[0], look = got[1];
       if (look.log) write(look.log, look.cached ? 'ok' : null);
       look.prefix = prefix;
+      look.psi24 = psi;
       state.oemLook = look;
       state.dev = 'oem';
       showRoll({ prefix: prefix, name: info.name, mode: info.mode, shift: info.shift, bw: info.bw, frames: look.frames, cache: null });
     }).catch(function (e) {
       setBusy(null);
-      write('OEM look not made: ' + e, 'err');
+      write((state.psi24 ? 'PSI 2.4 look' : 'OEM look') + ' not made: ' + e, 'err');
       write('Opening with the PakonX look instead.');
       openRollPakonx(prefix);
     });
@@ -1648,7 +1691,7 @@
     write('Framing: every frame moved ' + lines + ' film lines; developing the roll again.', 'cmd');
     flushLook().then(function () { return api.saveShift(r.prefix, lines); }).then(function () {
       // Developed again in the look on screen (the shift moves both).
-      var oemOn = state.dev === 'oem' && oemReady();
+      var oemOn = state.dev === 'oem' && lookReady();
       state.oemLook = null;
       if (oemOn) openRollOem(r.prefix); else openRollPakonx(r.prefix);
     }).catch(function (e) { failed(e, 'Framing not saved'); });
@@ -1980,7 +2023,7 @@
     if (state.busy || !r || state.loose || !!r.bw === bw) { filmSelect.value = r && r.bw ? 'bw' : 'colour'; return; }
     write('Film: ' + (bw ? 'black & white' : 'colour negative') + '; developing the roll again.', 'cmd');
     flushLook().then(function () { return api.saveFilm(r.prefix, bw); }).then(function () {
-      var oemOn = state.dev === 'oem' && oemReady();
+      var oemOn = state.dev === 'oem' && lookReady();
       state.oemLook = null;
       if (oemOn) openRollOem(r.prefix); else openRollPakonx(r.prefix);
     }).catch(function (e) { failed(e, 'Film not saved'); filmSelect.value = r.bw ? 'bw' : 'colour'; });
@@ -1992,7 +2035,7 @@
     if (state.busy || !r || state.loose || !hasIr(r) || iceOn(r) === (ice !== 'off')) { rollIce.input.checked = iceOn(r); return; }
     write('Dust removal ' + (ice === 'off' ? 'off' : 'on') + '; developing the roll again.', 'cmd');
     flushLook().then(function () { return api.saveIce(r.prefix, ice); }).then(function () {
-      var oemOn = state.dev === 'oem' && oemReady();
+      var oemOn = state.dev === 'oem' && lookReady();
       state.oemLook = null;
       if (oemOn) openRollOem(r.prefix); else openRollPakonx(r.prefix);
     }).catch(function (e) { failed(e, 'Dust removal not saved'); rollIce.input.checked = iceOn(r); });
@@ -2003,14 +2046,15 @@
     if (state.busy || !r || state.loose || (r.format || 'auto') === format) { frameFmtSelect.value = (r && r.format) || 'auto'; return; }
     write('Frame format: ' + format + '; framing the roll again.', 'cmd');
     flushLook().then(function () { return api.saveFrameFormat(r.prefix, format); }).then(function () {
-      var oemOn = state.dev === 'oem' && oemReady() && format !== 'half' && format !== 'pano';
+      var oemOn = state.dev === 'oem' && lookReady() && format !== 'half' && format !== 'pano';
       state.oemLook = null;
       if (oemOn) openRollOem(r.prefix); else openRollPakonx(r.prefix);
     }).catch(function (e) { failed(e, 'Frame format not saved'); frameFmtSelect.value = r.format || 'auto'; });
   }
   function setDev(dev) {
-    if (state.busy || !state.roll) { devSelect.value = state.dev; return; }
+    if (state.busy || !state.roll) { devSelect.value = devValue(); return; }
     if (zoomAt) exitZoom();
+    var psi = dev === 'psi24';
     if (dev === 'pakonx') {
       if (state.roll.cache) {
         state.dev = 'pakonx';
@@ -2027,33 +2071,44 @@
       });
       return;
     }
-    if (!oemReady()) {
-      devSelect.value = state.dev;
-      write('The OEM look files are missing: choose them in Settings, OEM look' +
-            (bundledOem.host ? '.' : ' (oem_host.exe was not found either).'), 'err');
+    var wasPsi = state.psi24;
+    state.psi24 = psi;
+    if (!lookReady()) {
+      state.psi24 = wasPsi;
+      devSelect.value = devValue();
+      var psiFolder = !!(psi24Dir || bundledOem.psi24);
+      write(psi && psiFolder && !bundledOem.kcdfs && tauri
+              ? 'C:\\KCDFS is missing: copy the KCDFS folder of the PSI 2.4 install there.'
+            : psi ? 'The PSI 2.4 folder is missing: choose it in Settings, Development, PSI 2.4 look' +
+                  (bundledOem.host ? '.' : ' (oem_host.exe was not found either).')
+                : 'The OEM look files are missing: choose them in Settings, OEM look' +
+                  (bundledOem.host ? '.' : ' (oem_host.exe was not found either).'), 'err');
       return;
     }
-    if (state.oemLook && state.oemLook.prefix === state.roll.prefix) {
+    if (state.oemLook && state.oemLook.prefix === state.roll.prefix && !!state.oemLook.psi24 === psi) {
       state.dev = 'oem';
       renderTable();
       return;
     }
     var roll = state.roll;
-    setBusy('Developing (OEM look)', true);
-    write('> pakon-cli frames ' + roll.prefix + ' --pakon-look --oem ' + (oem.oem || bundledOem.oem) + ' --capture ' + (oem.capture || bundledOem.capture) +
+    setBusy(psi ? 'Developing (PSI 2.4 look)' : 'Developing (OEM look)', true);
+    write('> pakon-cli frames ' + roll.prefix + (psi ? ' --psi24-look --oem ' + (psi24Dir || bundledOem.psi24)
+          : ' --pakon-look --oem ' + (oem.oem || bundledOem.oem) + ' --capture ' + (oem.capture || bundledOem.capture)) +
           (oem.eeprom ? ' --eeprom ' + oem.eeprom : ''), 'cmd');
-    api.openLook(roll.prefix, oem).then(function (look) {
+    api.openLook(roll.prefix, lookOpts()).then(function (look) {
       setBusy(null);
       if (look.log) write(look.log, look.cached ? 'ok' : null);
-      if (state.roll !== roll) return;
+      if (state.roll !== roll) { state.psi24 = wasPsi; return; }
       look.prefix = roll.prefix;
+      look.psi24 = psi;
       state.oemLook = look;
       state.dev = 'oem';
       renderTable();
     }).catch(function (e) {
       setBusy(null);
-      devSelect.value = state.dev;
-      failed(e, 'No OEM look');
+      state.psi24 = wasPsi;
+      devSelect.value = devValue();
+      failed(e, psi ? 'No PSI 2.4 look' : 'No OEM look');
     });
   }
 
@@ -2080,7 +2135,7 @@
             (opts.name != null ? ' --name "' + opts.name + '" --start ' + opts.start + ' --digits ' + opts.digits
               : opts.dxNames ? ' --dx-names' : '') + (pictures.length ? ' --pictures ' + pictures.join(',') : '') +
             (state.tailFirst ? ' --tail-first' : '') + (r.shift ? ' --shift ' + r.shift : ''), 'cmd');
-      var run = state.dev === 'oem' ? api.saveLook(r.prefix, oem, pictures, dest, opts)
+      var run = state.dev === 'oem' ? api.saveLook(r.prefix, lookOpts(), pictures, dest, opts)
         : api.savePictures(r.prefix, state.tailFirst, opts, pictures, dest);
       return run.then(function (res) {
         setBusy(null);
@@ -2290,7 +2345,7 @@
       : !dxKey ? 'Film presets: this scan read no DX code.'
       : presets[dxKey] ? 'Film preset for DX ' + dxKey + ' is set; new rolls of this film open with it.'
       : 'No preset for DX ' + dxKey + ' yet: grade a picture, then Save film preset.';
-    devSelect.value = state.dev;
+    devSelect.value = devValue();
     devSelect.disabled = state.busy || !state.roll;
     filmSelect.value = state.roll && state.roll.bw ? 'bw' : 'colour';
     filmSelect.disabled = state.busy || !state.roll || !!state.loose;
@@ -2299,6 +2354,13 @@
     frameFmtSelect.disabled = state.busy || !state.roll || !!state.loose;
     rollIce.input.disabled = state.busy || !hasIr(state.roll) || !!state.loose;
     iceRow.title = state.roll && !hasIr(state.roll) ? 'Needs a scan made with Dust removal (ICE) switched on.' : '';
+    psi24Chip.replaceChildren(P.StatusChip({ label: psi24Ready() ? 'Ready' : 'Not set up', tone: psi24Ready() ? 'ok' : 'neutral' }));
+    facts(psi24Facts, [['Folder', psi24Dir ? shortPath(psi24Dir)
+                                 : bundledOem.psi24_source === 'bundled' ? 'Bundled'
+                                 : bundledOem.psi24_source === 'appdata' ? 'App data (psi24)' : 'Not set', !!psi24Dir],
+                       ['KCDFS', bundledOem.kcdfs_present ? 'Present (C:\\KCDFS)'
+                                 : bundledOem.kcdfs ? 'Bundled (copied to C:\\KCDFS on first use)'
+                                 : 'Missing (copy it to C:\\KCDFS)', !!bundledOem.kcdfs_present]]);
     oemChip.replaceChildren(P.StatusChip({ label: oemReady() ? 'Ready' : 'Not set up', tone: oemReady() ? 'ok' : 'neutral' }));
     facts(oemFacts, [['OEM', oemLabel(oem.oem, bundledOem.oem), true], ['Capture', oemLabel(oem.capture, bundledOem.capture), true],
                      ['EEPROM', oem.eeprom ? shortPath(oem.eeprom) : 'From the scan', true],

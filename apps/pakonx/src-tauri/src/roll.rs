@@ -273,11 +273,12 @@ struct Progress {
 /// Counts pictures in pakon-cli's stdout: each "  frame N:" line lists a
 /// picture of the roll, each "written: " line (not frames.json) finishes
 /// one; for the OEM look ("look"), each JPEG the OEM DLL saves does, as
-/// it happens (its "written:" lines come all at the end). Returns true
-/// when the counts changed.
+/// it happens (its "written:" lines come all at the end), and for the PSI
+/// 2.4 look each picture the DLL renders (pakon-cli encodes those JPEGs).
+/// Returns true when the counts changed.
 fn count_progress(op: &str, line: &str, total: &mut usize, done: &mut usize) -> bool {
     if op == "look" {
-        if line.starts_with("PISaveFilePlanar_8") {
+        if line.starts_with("PISaveFilePlanar_8") || line.starts_with("PIColorSceneBalanceColNegPlanar") {
             *done += 1;
             return true;
         }
@@ -961,6 +962,15 @@ mod tests {
             count_progress("look", l, &mut total, &mut done);
         }
         assert_eq!((total, done), (2, 1));
+        // The PSI 2.4 look: each render counts (no PISaveFilePlanar_8).
+        let psi = "  frame  1: lines 1..2 (1)  [nice]\n  frame  2: lines 3..4 (1)  [nice]\n\
+                   PIKcdfsChainLoop -> 00000000 (900 ms)\nPIColorSceneBalanceColNegPlanar -> 00000000 (80 ms)\n\
+                   PIColorSceneBalanceColNegPlanar -> 00000000 (80 ms)\nwritten: c/x.look/look01.jpg\n";
+        let (mut total, mut done) = (0, 0);
+        for l in psi.lines() {
+            count_progress("look", l, &mut total, &mut done);
+        }
+        assert_eq!((total, done), (2, 2));
     }
 
     #[test]
