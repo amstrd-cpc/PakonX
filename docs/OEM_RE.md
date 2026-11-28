@@ -699,6 +699,56 @@ density frames and thumbnails, writes the script and runs `oem_host`;
 PakonIMAu writes the JPEGs (river1 and strip8: the OEM's pictures by eye,
 JPEG structure equal to the OEM's).
 
+### 13.4a The PSI 2.4 look (KCDFS + EBP), `frames --psi24-look`
+
+The PSI 2.4 `PakonIMAu.dll` has no `PIAnsel*` exports (and only
+`PIColorAdjustPlanar_8`). Its C-41 roll balance is KCDFS; `tools/oem_host`
+drives it from a script (`psi24_script`, `process/look.hpp`). Evidence:
+`[HOST RUN, Win10, 2026-11-26]` on the PSI 2.4 test kit's frame 10
+(`rpd10.raw`, the OEM's `real_10.tif`) and the open-pakon RE notes
+(open-pakon `docs/PSI24_RE_NOTES.md` §5); since then run on PakonX scans (Base 8, 2026-11-26;
+Base 16, 2026-11-28), below.
+
+- `PIBegin(dir, 0, 0, settings*, 0, 0, 0, romm.pf, rpd.pf, srgb.pf, ColRevLut1.pf,
+  ColRevLutS6.lut)` returns 0 only when `<dir>\Logs\` exists (else -3,
+  Windows error 3) and `C:\KCDFS\` holds the KCDFS folder (else -20, the DLL's
+  `Logs\PakonErrorLogPI.txt` says `SbuGetPcode`). `settings` +0x60/+0x68/+0x70
+  are the NegMatrix constants, as in §13.3.
+- `PIKcdfsStartNewRoll(lut*, dminR, dminG, dminB)`: `lut` = 3 x 4096 u16, filled
+  by the chain loop. `PIKcdfsAddThumbNail(desc*)`, desc `{u16 planar data*, _,
+  width @+8, height @+0xc}`, 250 x 375 per picture (the Ansel thumbnail).
+  `PIKcdfsChainLoop(1, 0)`, then `PIKcdfsGetShift_R/G/B(index)` return the
+  picture's shifts, **0-based** (three distinct thumbnails: indices 0..2
+  differ, later indices repeat the last).
+- `PIColorSceneBalanceColNegPlanar(desc*)`, desc `{in*, out*, w @+8, h @+0xc,
+  adjust @+0x10, R/G/B shift @+0x14/+0x18/+0x1c, flags @+0x44 = 1 (EBP),
+  notc41 @+0x6c = 0, LUT plane pointers @+0x60/+0x64/+0x68}`: reads 12-bit
+  planar RPD (3000 x 2000), writes **8-bit planar RGB to `out`** (not in
+  place). **The shifts are ignored unless `+0x10` is non-zero.**
+- Kit frame 10, shifts 708/373/-15 (the kit author's fit): MAE 2.72 vs the
+  OEM's TIFF; shifts from ChainLoop on 10 copies of one thumbnail
+  (698/338/-67): MAE 4.69 (the real shifts need the roll's thumbnails).
+- Density scale = the RPD scale, checked on a PakonX scan (Base 8, 4 pictures,
+  2026-11-26): the CLI's dmin (film base) reads 467/804/1125 against the
+  expected 470/800/1140, and no sample is cut at 4095 `[VERIFIED: hardware
+  scan]` (one film; dmin is PakonX's own 1st-percentile estimate).
+- Rotation direction (`psi24_rotate`, 90 degrees counter-clockwise): the same
+  roll through the Ansel look matches unturned, luma correlation 0.98-0.995,
+  every other turn or mirror at most 0.66 `[VERIFIED: hardware scan]`.
+- `pref_flag` (PIKcdfsChainLoop's 2nd argument): 0 and 1 give byte-identical
+  shifts and pictures on the same roll with `do_scp` 1, so it does not matter
+  here (tried with a temporary `--psi24-pref` flag, since removed: the script
+  passes 0; the flag belongs to the Preference step, which the SCP path does
+  not run) `[VERIFIED: hardware scan]`.
+- Thumbnails are clamped to 0..4095 like the pictures (KCDFS indexes its
+  4096-entry LUTs with them), and a roll of more than 40 pictures is refused:
+  `PIKcdfsAddThumbNail` takes up to 40 per roll (open-pakon
+  `PSI24_RE_NOTES.md` §5); batching is not reproduced.
+- Base 16 (full roll, 37 pictures, 3000 x 2000, 2026-11-28): no errors,
+  plausible colours, no clipping in the frames sampled `[VERIFIED: hardware
+  scan]`. Its density scale (film base vs expected) `[UNVERIFIED]`.
+- Base 4 (upscaled by PakonIMAu) and B&W are refused.
+
 ### 13.5 Still open
 
 - **Digital ICE is `DMLDICELib.dll`**, self-contained (imports KERNEL32

@@ -124,6 +124,7 @@ struct LookOptions {
     std::size_t hosts{0}; // --look-hosts: oem_host processes at once, 0 = by the cores
     bool bw{false};       // --bw: black-and-white film (TLB's BnW_NORMAL)
     bool raw{false};      // --look-raw: keep each picture's 8-bit planar RGB too
+    bool psi24{false};    // --psi24-look: the PSI 2.4 DLL (KCDFS + EBP), not the Ansel one
 };
 
 std::vector<unsigned char> read_bytes(const fs::path& path) {
@@ -185,14 +186,15 @@ int run_hosts(const std::vector<std::vector<fs::path>>& argvs, std::FILE* err) {
 int run_look(const std::string& raw_path, const process::ScanInfo& info,
              const process::FrameSplit& split, const std::string& stem, const LookOptions& o,
              std::FILE* out, std::FILE* err) {
+    const char* const flag = o.psi24 ? "--psi24-look" : "--pakon-look";
     if (info.reversal) {
-        std::fprintf(err, "error: frames: --pakon-look develops negatives only; this roll was "
-                          "scanned as an E-6 slide\n");
+        std::fprintf(err, "error: frames: %s develops negatives only; this roll was "
+                          "scanned as an E-6 slide\n", flag);
         return 2;
     }
     if (split.half || split.pano) {
-        std::fprintf(err, "error: frames: --pakon-look frames 24x36 only; this roll is set to "
-                          "%s frames\n", split.half ? "half" : "panoramic");
+        std::fprintf(err, "error: frames: %s frames 24x36 only; this roll is set to "
+                          "%s frames\n", flag, split.half ? "half" : "panoramic");
         return 2;
     }
     const auto geo = process::look_geometry(info.mode);
@@ -200,7 +202,35 @@ int run_look(const std::string& raw_path, const process::ScanInfo& info,
         std::fprintf(err, "error: frames: %s\n", geo.error().message.c_str());
         return 1;
     }
-    if (o.oem.empty() || o.capture.empty()) {
+    if (o.psi24) {
+        // The PSI 2.4 DLL renders a pure rotation of the OEM frame; Base 4 is
+        // upscaled by PakonIMAu (not reproduced), B&W is not captured.
+        if (geo->out_width != geo->height || geo->out_height != geo->width || o.bw) {
+            std::fprintf(err, "error: frames: --psi24-look supports Base 8 / Base 16 colour "
+                              "negatives only\n");
+            return 2;
+        }
+        if (o.oem.empty()) {
+            std::fprintf(err, "error: frames: --psi24-look needs --oem DIR (PSI 2.4 PakonIMAu.dll "
+                              "and its dependencies)\n");
+            return 2;
+        }
+        // KCDFS opens C:/KCDFS/... by fixed path; PIBegin writes <oem>\Logs\.
+        std::error_code kec;
+        if (!fs::exists("C:/KCDFS/kcdfs.su", kec)) {
+            std::fprintf(err, "error: frames: C:\\KCDFS\\ is missing: copy the KCDFS folder of the "
+                              "PSI 2.4 install there (PakonIMAu.dll reads it by that path)\n");
+            return 1;
+        }
+        // PIBegin fails (-3) without it, so a read-only folder (Program Files) is named here.
+        const auto logs = fs::path(o.oem) / "Logs";
+        fs::create_directories(logs, kec);
+        if (kec || !fs::is_directory(logs, kec)) {
+            std::fprintf(err, "error: frames: cannot create %s (PakonIMAu.dll logs there): "
+                              "choose a writable PSI 2.4 folder\n", logs.string().c_str());
+            return 1;
+        }
+    } else if (o.oem.empty() || o.capture.empty()) {
         std::fprintf(err, "error: frames: --pakon-look needs --oem DIR and --capture DIR\n");
         return 2;
     }
@@ -223,7 +253,8 @@ int run_look(const std::string& raw_path, const process::ScanInfo& info,
                           "pass --eeprom <dump from pakon-cli eeprom --dump>\n");
         return 1;
     }
-    auto settings = read_bytes(fs::path(o.capture) / "settings.bin");
+    auto settings = o.psi24 ? std::vector<unsigned char>(0x400, 0)
+                            : read_bytes(fs::path(o.capture) / "settings.bin");
     if (settings.size() < 0x74) {
         std::fprintf(err, "error: frames: no settings.bin in %s\n", o.capture.c_str());
         return 1;
@@ -249,9 +280,17 @@ int run_look(const std::string& raw_path, const process::ScanInfo& info,
             pics.push_back(&f);
         }
     }
+    // PIKcdfsAddThumbNail takes up to 40 thumbnails per roll [open-pakon
+    // docs/PSI24_RE_NOTES.md §5]; batching a longer roll is not reproduced.
+    if (o.psi24 && pics.size() > 40) {
+        std::fprintf(err, "error: frames: --psi24-look balances up to 40 pictures per roll; "
+                          "this roll has %zu\n", pics.size());
+        return 2;
+    }
     std::vector<std::vector<std::uint16_t>> thumbs(pics.size());
     std::vector<std::size_t> firsts(pics.size());
     std::vector<std::string> errors(pics.size());
+    std::vector<std::size_t> clamped(pics.size(), 0); // psi24: samples cut to 12 bits
     const std::size_t workers =
         std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, std::max<std::size_t>(1, std::min<std::size_t>(pics.size(), 8)));
     const auto work_on = [&](std::size_t w) {
@@ -273,12 +312,25 @@ int run_look(const std::string& raw_path, const process::ScanInfo& info,
                 return;
             }
             std::vector<std::uint16_t> dens;
-            for (const auto& pl : planes->plane) {
-                dens.insert(dens.end(), pl.begin(), pl.end());
+            if (o.psi24) {
+                std::size_t cut = 0;
+                dens = process::psi24_rotate(*planes, cut);
+                clamped[k] = cut;
+            } else {
+                for (const auto& pl : planes->plane) {
+                    dens.insert(dens.end(), pl.begin(), pl.end());
+                }
             }
             thumbs[k] = process::look_thumbnail(*planes, geo->div);
+            if (o.psi24) { // KCDFS indexes 4096-entry LUTs with these, as with the pictures
+                for (auto& v : thumbs[k]) {
+                    v = std::min<std::uint16_t>(v, 4095);
+                }
+            }
             const std::size_t n = k + 1;
-            if (!write_bytes(work / std::format("dens{:02}.raw", n), dens.data(), 2 * dens.size()) ||
+            const std::string dens_name =
+                o.psi24 ? std::format("psi{:02}.raw", n) : std::format("dens{:02}.raw", n);
+            if (!write_bytes(work / dens_name, dens.data(), 2 * dens.size()) ||
                 !write_bytes(work / std::format("thumb{:02}.raw", n), thumbs[k].data(),
                              2 * thumbs[k].size())) {
                 errors[k] = "cannot write in " + work.string();
@@ -304,7 +356,11 @@ int run_look(const std::string& raw_path, const process::ScanInfo& info,
         }
     }
     for (std::size_t k = 0; k < pics.size(); ++k) {
-        std::fprintf(out, "look: frame %2zu lines %zu..%zu\n", k + 1, firsts[k], firsts[k] + geo->height);
+        std::fprintf(out, "look: frame %2zu lines %zu..%zu", k + 1, firsts[k], firsts[k] + geo->height);
+        if (clamped[k] > 0) { // PSI 2.4 takes 12-bit RPD; a lot of cut samples = a wrong scale
+            std::fprintf(out, " (%zu samples above 4095 clamped)", clamped[k]);
+        }
+        std::fprintf(out, "\n");
     }
     if (thumbs.empty()) {
         std::fprintf(err, "error: frames: no pictures for the look\n");
@@ -322,11 +378,14 @@ int run_look(const std::string& raw_path, const process::ScanInfo& info,
         for (std::size_t n = h + 1; n <= thumbs.size(); n += hosts) {
             share.push_back(n);
         }
-        const auto script = process::look_script(thumbs.size(), work.string(),
-                                                 fs::absolute(o.capture).string(), *geo, dmin, o.dx,
-                                                 hosts > 1 ? std::span<const std::size_t>(share)
-                                                           : std::span<const std::size_t>(),
-                                                 o.bw, o.raw);
+        const auto only = hosts > 1 ? std::span<const std::size_t>(share)
+                                    : std::span<const std::size_t>();
+        const auto script =
+            o.psi24 ? process::psi24_script(thumbs.size(), work.string(), geo->out_width,
+                                            geo->out_height, dmin, only)
+                    : process::look_script(thumbs.size(), work.string(),
+                                           fs::absolute(o.capture).string(), *geo, dmin, o.dx, only,
+                                           o.bw, o.raw);
         const auto name = hosts > 1 ? std::format("look{}.txt", h + 1) : std::string("look.txt");
         if (!write_bytes(work / name, script.data(), script.size())) {
             std::fprintf(err, "error: frames: cannot write in %s\n", work.string().c_str());
@@ -335,11 +394,18 @@ int run_look(const std::string& raw_path, const process::ScanInfo& info,
         runs.push_back({fs::path(o.host), fs::path("script"), fs::absolute(o.oem), work / "settings.bin",
                         work / name});
     }
-    std::fprintf(out, "look: %zux%zu frames -> %zux%zu JPEG; dmin %u/%u/%u; DX %d/%d%s; running %s\n",
-                 geo->width, geo->height, geo->out_width, geo->out_height, dmin[0], dmin[1],
-                 dmin[2], o.dx.product, o.dx.specifier,
-                 o.dx.product < 0 ? " (unknown: pass --film-dx)" : o.dx_given ? " (--film-dx)" : " (scan)",
-                 o.host.c_str());
+    if (o.psi24) { // KCDFS balances the roll itself: no DX code is used
+        std::fprintf(out, "look: %zux%zu frames -> %zux%zu JPEG; dmin %u/%u/%u; PSI 2.4 (KCDFS); "
+                          "running %s\n",
+                     geo->width, geo->height, geo->out_width, geo->out_height, dmin[0], dmin[1],
+                     dmin[2], o.host.c_str());
+    } else {
+        std::fprintf(out, "look: %zux%zu frames -> %zux%zu JPEG; dmin %u/%u/%u; DX %d/%d%s; running %s\n",
+                     geo->width, geo->height, geo->out_width, geo->out_height, dmin[0], dmin[1],
+                     dmin[2], o.dx.product, o.dx.specifier,
+                     o.dx.product < 0 ? " (unknown: pass --film-dx)" : o.dx_given ? " (--film-dx)" : " (scan)",
+                     o.host.c_str());
+    }
     std::fprintf(out, "look: %zu host%s at once\n", hosts, hosts == 1 ? "" : "s");
     std::fflush(out);
     const int rc = run_hosts(runs, err);
@@ -350,7 +416,36 @@ int run_look(const std::string& raw_path, const process::ScanInfo& info,
     }
     for (std::size_t n = 1; n <= thumbs.size(); ++n) {
         fs::remove(work / std::format("dens{:02}.raw", n), ec);
+        fs::remove(work / std::format("psi{:02}.raw", n), ec);
         fs::remove(work / std::format("thumb{:02}.raw", n), ec);
+        if (o.psi24) {
+            // PSI 2.4 has no save export we use: encode the 8-bit planar RGB here
+            // (quality 90, as TLB saves).
+            const auto rgb_path = work / std::format("look{:02}.rgb", n);
+            const auto planar = read_bytes(rgb_path);
+            const std::size_t pix = geo->out_width * geo->out_height;
+            if (planar.size() != 3 * pix) {
+                std::fprintf(err, "error: frames: %s: %zu bytes, want %zu\n", rgb_path.string().c_str(),
+                             planar.size(), 3 * pix);
+                return 1;
+            }
+            std::vector<std::uint8_t> inter(3 * pix);
+            for (std::size_t i = 0; i < pix; ++i) {
+                for (std::size_t c = 0; c < 3; ++c) {
+                    inter[3 * i + c] = planar[c * pix + i];
+                }
+            }
+            const auto jpg = (work / std::format("look{:02}.jpg", n)).string();
+            if (auto w = image::write_jpeg(jpg, static_cast<std::uint32_t>(geo->out_width),
+                                           static_cast<std::uint32_t>(geo->out_height), inter, 90);
+                !w) {
+                std::fprintf(err, "error: frames: %s: %s\n", jpg.c_str(), w.error().message.c_str());
+                return 1;
+            }
+            if (!o.raw) {
+                fs::remove(rgb_path, ec);
+            }
+        }
         std::fprintf(out, "written: %s\n", (work / std::format("look{:02}.jpg", n)).string().c_str());
     }
     return 0;
@@ -601,7 +696,15 @@ void print_frames_usage(std::FILE* out) {
                  "             --eeprom: for scans whose sidecar lacks unit.neg_matrix;\n"
                  "             --film-dx P/S: the film's DX product/specifier when the scan has\n"
                  "             none (scans from 2026-10-22 on record and decode it; the OEM\n"
-                 "             logs it in Logs\\DxCode.txt); Ansel balances by film type\n");
+                 "             logs it in Logs\\DxCode.txt); Ansel balances by film type\n"
+                 "  frames <prefix> --psi24-look --oem DIR [--oem-host EXE] [--out-dir DIR]\n"
+                 "             the PSI 2.4 look (Windows): the same densities, then the PSI 2.4\n"
+                 "             PakonIMAu.dll's KCDFS roll balance (SCP LUT + per-picture\n"
+                 "             shifts) and its EBP colour-negative render, via oem_host;\n"
+                 "             writes <prefix>.look/lookNN.jpg (quality 90). --oem: the PSI 2.4\n"
+                 "             PakonIMAu.dll + kodakcms/ekjpegi/xerces and Config\\ColorCorrection;\n"
+                 "             C:\\KCDFS\\ must hold the PSI 2.4 KCDFS folder. Base 8/16 colour\n"
+                 "             negatives only (docs/OEM_RE.md 13.4a)\n");
 }
 
 int run_frames_command(const std::vector<std::string>& args, std::FILE* out, std::FILE* err) {
@@ -700,6 +803,8 @@ int run_frames_command(const std::vector<std::string>& args, std::FILE* out, std
             }
         } else if (args[i] == "--pakon-look") {
             pakon_look = true;
+        } else if (args[i] == "--psi24-look") {
+            pakon_look = look.psi24 = true;
         } else if (args[i] == "--oem" && i + 1 < args.size()) {
             look.oem = args[++i];
         } else if (args[i] == "--capture" && i + 1 < args.size()) {

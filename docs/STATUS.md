@@ -73,6 +73,21 @@ builds (GCC, clang ASan/UBSan/TSan, MinGW-w64 under Wine) were last run on
   per film kind), `--film-gate`, `--hot-start` (batch scanning). Simulator
   tests only. Half-frame placement (`frames --format`) is tested on
   synthetic profiles only: no half-frame scan yet.
+- PSI 2.4 look (`frames --psi24-look`, OEM_RE §13.4a): built and unit-tested
+  (2026-11-26); the DLL call chain was validated on the PSI 2.4 test kit's
+  frame (MAE 2.72 vs the OEM TIFF with the kit's shifts); `pref_flag` makes no
+  difference. First PakonX scan
+  (Base 8, 4 pictures, 2026-11-26): runs clean; the rotation direction is
+  confirmed against the Ansel look (luma correlation 0.98-0.995 unturned, ≤0.66
+  for any other turn or mirror); the colours are natural but lighter and less
+  saturated than Ansel's (mean abs. difference 11-16 levels); film base 467/804/1125
+  vs the expected 470/800/1140, so PakonX's density scale is the RPD scale.
+  Base 16 (full roll, 37 pictures, 3000 x 2000, 2026-11-28): runs clean, the
+  colours are plausible, no clipping in the frames sampled; its density scale
+  (film base vs expected) was not checked. PakonX has it as "PSI 2.4 look" (Look panel, Develop with; Settings,
+  Development picks the PSI 2.4 DLL folder, default `<app data>/psi24`; it
+  needs `C:\KCDFS`): same light table and saving as the OEM look, through
+  `frames --psi24-look`.
 - Slides (ColRev). Colour negative (CN-Enhanced) and black-and-white negative
   are covered: B&W runs TLB's BnW_NORMAL path (roll +0x20 = 4, scene balance
   +0x48 = 4, colour adjust +0x4c = 1), a replay byte-identical to the OEM's
