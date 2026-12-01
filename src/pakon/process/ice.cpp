@@ -147,32 +147,38 @@ IceReport ice_correct(std::span<std::uint16_t> rows, std::size_t lines, const Sc
     std::nth_element(dev.begin(), dmid, dev.end());
     const double sigma = std::max(0.002, 1.4826 * *dmid);
     rep.sigma = sigma;
-    // Seeds, grown over fainter neighbours (hysteresis), then a ring.
+    // Seeds, grown over fainter neighbours (hysteresis) at most kGrowReach
+    // pixels from a seed, then a ring. Unbounded, the growth ran from a speck
+    // through a dense dye's faint IR ghost and took a whole leg on 7936 #21
+    // (21 % of the ghost under the grow level, 2026-12-01).
+    constexpr std::uint8_t kGrowReach = 8;
     const auto [sigmas, ring] = tuning(strength);
     const double seed = 1.0 - sigmas * sigma;
     const double grow = 1.0 - 2.0 * sigma;
     std::vector<std::uint8_t> mask(lines * h, 0);
-    std::vector<std::size_t> stack;
+    std::vector<std::size_t> front, next_front;
     for (std::size_t i = 0; i < lines * h; ++i) {
         if (ir[i] < seed) {
             mask[i] = 1;
-            stack.push_back(i);
+            front.push_back(i);
         }
     }
-    while (!stack.empty()) {
-        const std::size_t i = stack.back();
-        stack.pop_back();
-        for (const auto [dr, dp] : kSides) {
-            const long rr = static_cast<long>(i / h) + dr, pp = static_cast<long>(i % h) + dp;
-            if (!inside(rr, pp)) {
-                continue;
-            }
-            const std::size_t j = static_cast<std::size_t>(rr) * h + static_cast<std::size_t>(pp);
-            if (!mask[j] && ir[j] < grow) {
-                mask[j] = 1;
-                stack.push_back(j);
+    for (std::uint8_t step = 1; step <= kGrowReach && !front.empty(); ++step) {
+        next_front.clear();
+        for (const std::size_t i : front) {
+            for (const auto [dr, dp] : kSides) {
+                const long rr = static_cast<long>(i / h) + dr, pp = static_cast<long>(i % h) + dp;
+                if (!inside(rr, pp)) {
+                    continue;
+                }
+                const std::size_t j = static_cast<std::size_t>(rr) * h + static_cast<std::size_t>(pp);
+                if (!mask[j] && ir[j] < grow) {
+                    mask[j] = 1;
+                    next_front.push_back(j);
+                }
             }
         }
+        front.swap(next_front);
     }
     for (std::size_t pass = 0; pass < ring; ++pass) {
         std::vector<std::uint8_t> next = mask;
@@ -191,54 +197,94 @@ IceReport ice_correct(std::span<std::uint16_t> rows, std::size_t lines, const Sc
         mask.swap(next);
     }
     // 5. Channel c sees the film spot of IR line r at raw line r + c * s.
+    // Fill from the edge inwards (onion peel: each pass sets every defect
+    // pixel touching known pixels to the mean of its known 8 neighbours),
+    // then relax to the smooth (harmonic) fill: kRelax over-relaxed sweeps
+    // of each filled pixel towards the mean of its 4 neighbours. Rays to the
+    // nearest clean pixel on four sides drew plaid blocks and dragged thin
+    // features across big specks as straight lines; the peel alone drew 45°
+    // chevrons (7936 #21: dust 70 x 40 px across a pole, 2026-12-01).
+    constexpr int kRelax = 200;
+    constexpr double kOmega = 1.85;
     const std::size_t s = static_cast<std::size_t>(std::max(0, line_shift));
-    constexpr long kReach = 64;
-    std::vector<std::uint16_t> orig(lines * h);
+    std::vector<std::uint8_t> known(lines * h);
+    std::vector<std::size_t> todo, left, holes;
+    std::vector<std::pair<std::size_t, std::uint16_t>> done;
+    std::vector<float> fill;
     for (std::size_t c = 0; c < 3; ++c) {
         const std::size_t off = c * s;
         if (off >= lines) {
             break;
         }
-        for (std::size_t r = 0; r < lines; ++r) {
+        // Known in this channel's raw coordinates: no defect at IR line rr - off.
+        todo.clear();
+        for (std::size_t rr = 0; rr < lines; ++rr) {
             for (std::size_t p = 0; p < h; ++p) {
-                orig[r * h + p] = at(r, 3 * p + c);
+                const bool bad = rr >= off && mask[(rr - off) * h + p];
+                known[rr * h + p] = !bad;
+                if (bad) {
+                    todo.push_back(rr * h + p);
+                }
             }
         }
-        // Clean in this channel's raw coordinates: no defect at IR line rr - off.
-        const auto clean = [&](long rr, long pp) {
-            const long ri = rr - static_cast<long>(off);
-            return ri < 0 || !mask[static_cast<std::size_t>(ri) * h + static_cast<std::size_t>(pp)];
-        };
-        for (std::size_t r = 0; r + off < lines; ++r) {
-            for (std::size_t p = 0; p < h; ++p) {
-                const std::size_t i = r * h + p;
-                if (!mask[i]) {
-                    continue;
-                }
-                const std::size_t raw_r = r + off;
-                {
-                    double sum = 0, wsum = 0;
-                    for (const auto [dr, dp] : kSides) {
-                        for (long k = 1; k <= kReach; ++k) {
-                            const long rr = static_cast<long>(raw_r) + dr * k;
-                            const long pp = static_cast<long>(p) + dp * k;
-                            if (!inside(rr, pp)) {
-                                break;
-                            }
-                            if (clean(rr, pp)) {
-                                const double w = 1.0 / static_cast<double>(k);
-                                sum += w * orig[static_cast<std::size_t>(rr) * h + static_cast<std::size_t>(pp)];
-                                wsum += w;
-                                break;
-                            }
+        rep.defects += c == 0 ? todo.size() : 0;
+        holes = todo;
+        while (!todo.empty()) {
+            left.clear();
+            done.clear();
+            for (const std::size_t i : todo) {
+                const long r = static_cast<long>(i / h), p = static_cast<long>(i % h);
+                double sum = 0;
+                int got = 0;
+                for (long dr = -1; dr <= 1; ++dr) {
+                    for (long dp = -1; dp <= 1; ++dp) {
+                        if ((dr || dp) && inside(r + dr, p + dp) &&
+                            known[static_cast<std::size_t>(r + dr) * h + static_cast<std::size_t>(p + dp)]) {
+                            sum += at(static_cast<std::size_t>(r + dr), 3 * static_cast<std::size_t>(p + dp) + c);
+                            ++got;
                         }
                     }
-                    if (wsum > 0) {
-                        at(raw_r, 3 * p + c) = static_cast<std::uint16_t>(std::lround(sum / wsum));
+                }
+                if (got > 0) {
+                    done.emplace_back(i, static_cast<std::uint16_t>(std::lround(sum / got)));
+                } else {
+                    left.push_back(i);
+                }
+            }
+            if (done.empty()) {
+                break; // nothing clean anywhere: leave as scanned
+            }
+            for (const auto& [i, v] : done) { // after the pass, so rings stay round
+                at(i / h, 3 * (i % h) + c) = v;
+                known[i] = 1;
+            }
+            todo.swap(left);
+        }
+        // Holes the peel reached (known now); unreached ones stay as scanned.
+        std::erase_if(holes, [&](std::size_t i) { return !known[i]; });
+        if (holes.empty()) {
+            continue;
+        }
+        fill.resize(lines * h);
+        for (std::size_t i = 0; i < lines * h; ++i) {
+            fill[i] = at(i / h, 3 * (i % h) + c);
+        }
+        for (int sweep = 0; sweep < kRelax; ++sweep) {
+            for (const std::size_t i : holes) {
+                const long r = static_cast<long>(i / h), p = static_cast<long>(i % h);
+                double sum = 0;
+                int got = 0;
+                for (const auto [dr, dp] : kSides) {
+                    if (inside(r + dr, p + dp)) {
+                        sum += fill[static_cast<std::size_t>(r + dr) * h + static_cast<std::size_t>(p + dp)];
+                        ++got;
                     }
                 }
-                rep.defects += c == 0;
+                fill[i] += static_cast<float>(kOmega * (sum / got - fill[i]));
             }
+        }
+        for (const std::size_t i : holes) {
+            at(i / h, 3 * (i % h) + c) = static_cast<std::uint16_t>(std::lround(std::clamp(fill[i], 0.0f, 65535.0f)));
         }
     }
     return rep;

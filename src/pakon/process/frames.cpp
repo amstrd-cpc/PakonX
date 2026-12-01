@@ -402,6 +402,16 @@ FrameSplit find_frames(std::span<const LineStats> profile, const ScanInfo& info)
     if (uniform.empty()) {
         return fs;
     }
+    // On a negative nothing is clearer than bare base, but a fogged leader,
+    // a light-struck tail or flat dense pictures can outnumber the gap lines
+    // (7936: base read 0.044 vs 0.145, 1 gap found, 2026-12-01). So the
+    // base is the clearest uniform level: the median of the uniform lines
+    // at >= 0.8 x their 99th percentile. A slide's gaps are opaque: plain median.
+    if (!info.reversal) {
+        std::sort(uniform.begin(), uniform.end());
+        const double top = uniform[(uniform.size() - 1) * 99 / 100];
+        uniform.erase(uniform.begin(), std::lower_bound(uniform.begin(), uniform.end(), 0.8 * top));
+    }
     std::nth_element(uniform.begin(), uniform.begin() + static_cast<std::ptrdiff_t>(uniform.size() / 2),
                      uniform.end());
     fs.base = uniform[uniform.size() / 2];

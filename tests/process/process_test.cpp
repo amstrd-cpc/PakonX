@@ -145,6 +145,16 @@ PAKON_TEST(frames_land_where_the_oem_places_them) {
     }
 }
 
+PAKON_TEST(a_long_fogged_leader_does_not_become_the_base) {
+    // 7936: uniform dense lines (fogged leader) outnumber the gap lines;
+    // the base must still be the bare base between the frames.
+    auto p = strip(300, 6, 1600, 80);
+    p.insert(p.begin() + 300, 4000, LineStats{0.02f, 0.019f, 0.021f, 5.0f});
+    const auto split = find_frames(p, info_for_pitch(1600, 300, std::nullopt));
+    EXPECT(std::abs(split.base - 0.15) < 0.01);
+    EXPECT(split.gaps.size() >= 6u);
+}
+
 PAKON_TEST(half_frames_are_found_by_their_half_way_gaps) {
     // Half frames: a picture of 728 lines every 800 (half the full pitch).
     const auto p = strip(300, 12, 800, 72);
@@ -641,6 +651,44 @@ PAKON_TEST(ice_fills_an_infrared_defect_in_each_channel_and_spares_silver) {
     const auto sv = ice_correct(silver, lines, info, static_cast<int>(s), IceStrength::strong);
     EXPECT(sv.silver && silver == before);
     EXPECT(parse_ice("strong") == IceStrength::strong && !parse_ice("max"));
+}
+
+PAKON_TEST(ice_does_not_drag_an_edge_pixel_across_a_big_speck) {
+    // 7936 #21: a thin red pole beside a big speck was smeared across it as
+    // a straight line. Flat film, speck 12 x 12, one bright pixel at its edge.
+    constexpr std::size_t px = 60, lines = 60;
+    ScanInfo info;
+    info.pixels = px;
+    info.ir = true;
+    for (std::size_t c = 0; c < 3; ++c) {
+        info.dark[c].assign(px, 0.0);
+        info.white[c].assign(px, 60000.0);
+    }
+    info.dark_ir.assign(px, 0.0);
+    info.white_ir.assign(px, 60000.0);
+    std::vector<std::uint16_t> rows(lines * 4 * px);
+    const auto speck = [](std::size_t r, std::size_t p) { return r >= 24 && r < 36 && p >= 24 && p < 36; };
+    for (std::size_t r = 0; r < lines; ++r) {
+        for (std::size_t p = 0; p < px; ++p) {
+            // A dense dye (green 30000) with a faint IR ghost runs on from
+            // the speck to the film edge.
+            const bool ghost = r >= 24 && r < 28 && p >= 36;
+            for (std::size_t c = 0; c < 3; ++c) {
+                rows[r * 4 * px + 3 * p + c] = speck(r, p) ? 6000 : ghost && c == 1 ? 30000 : 20000;
+            }
+            const double noise = 60.0 * static_cast<double>((r * 7 + p * 13) % 5) - 120.0;
+            rows[r * 4 * px + 3 * px + p] =
+                static_cast<std::uint16_t>((speck(r, p) ? 18000.0 : ghost ? 53620.0 : 54000.0) + noise);
+        }
+    }
+    rows[30 * 4 * px + 3 * 21] = 60000; // red, outside the speck and its ring
+    const auto rep = ice_correct(rows, lines, info, 0, IceStrength::normal);
+    EXPECT(rep.ran && rep.defects >= 144);
+    // The far side of the speck on the bright pixel's line stays at the film.
+    EXPECT(std::abs(static_cast<double>(rows[30 * 4 * px + 3 * 34]) - 20000.0) < 500.0);
+    EXPECT(std::abs(static_cast<double>(rows[33 * 4 * px + 3 * 30 + 1]) - 20000.0) < 500.0);
+    // The ghost is picture, not dust: far from the speck it stays as scanned.
+    EXPECT_EQ(rows[25 * 4 * px + 3 * 55 + 1], 30000u);
 }
 
 PAKON_TEST(adjustments_parse_by_picture_and_refuse_wild_values) {

@@ -19,11 +19,14 @@
 //      the clean pixels' IR is fitted as a + b * D_red and divided out;
 //   4. defects: IR more than the strength's number of noise widths below
 //      clean film (noise from the median absolute deviation), grown over
-//      neighbours more than 2 noise widths down, dilated by a ring;
-//   5. every defect pixel is filled per channel from the nearest clean
-//      pixels on the four sides, weighted by 1 / distance. Dividing by the
-//      IR transmission instead left the specks visible on 7908: the IR
-//      dip is shallower and wider than the visible one (2026-11-06).
+//      neighbours more than 2 noise widths down (at most 8 pixels from a
+//      seed), dilated by a ring;
+//   5. every defect is filled per channel from its edge inwards (onion
+//      peel), then relaxed to a smooth harmonic fill (rays to the nearest
+//      clean pixel on four sides streaked big specks on 7936, 2026-12-01).
+//      Dividing by the IR transmission instead left the specks visible on
+//      7908: the IR dip is shallower and wider than the visible one
+//      (2026-11-06).
 // Registration: the IR row reads the same film line as the red row; green
 // and blue see it s and 2s lines later (s = PositiveParams::line_shift),
 // measured on 7908 (Base 4: R 0, G +4, B +8) and 13212 (Base 16: R 0..1,
