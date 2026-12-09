@@ -223,6 +223,25 @@ drops empty folders, and PIBegin then fails with -20): the DLL writes its
 logs and Ansel cache inside its own folder, which Program Files does not
 allow. It copies again when the DLL or PakonX's version changes.
 
+**Develop with: PSI 2.4 look** (`frames --psi24-look`, Windows) uses the
+PSI 2.4 build of PakonIMAu.dll. The installer carries it when these are
+in `src-tauri/oem/` too (optional; without them the user chooses a PSI 2.4
+folder in Settings):
+
+```
+src-tauri/oem/psi24/   the PSI 2.4 DLL folder (PakonIMAu.dll, kodakcms, ekjpegi, xerces, Config\ColorCorrection)
+src-tauri/oem/kcdfs/   the PSI 2.4 install's KCDFS folder (kcdfs.su, …)
+```
+
+`oem/psi24` is staged like `oem/install`, into
+`%LOCALAPPDATA%\app.pakonx.desktop\oem-psi24` with its `Logs` folder. The
+DLL reads KCDFS from `C:\KCDFS\` by fixed path, so on first use of the
+look the app copies `oem/kcdfs` there when `C:\KCDFS` does not exist yet
+(an existing one is left alone; where creating it is not allowed, the
+user is told to copy it by hand). The folder chosen in Settings comes
+first, then the bundle, then a copy of the user's own in
+`%LOCALAPPDATA%\app.pakonx.desktop\psi24` (for builds without the bundle).
+
 Nothing needs setting up: **Settings** (app bar) holds the orders' base
 folder, the theme, which look rolls open with, the OEM look files and
 About. Its "OEM look files" show them as Bundled and can point to other

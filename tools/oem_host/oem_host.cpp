@@ -78,7 +78,9 @@ bool load(const std::wstring& dir, Oem& oem) {
     oem.begin = reinterpret_cast<PIBeginFn>(GetProcAddress(oem.dll, "PIBegin"));
     oem.end = reinterpret_cast<PIEndFn>(GetProcAddress(oem.dll, "PIEnd"));
     oem.color_adjust = reinterpret_cast<PIColorAdjustFn>(GetProcAddress(oem.dll, "PIColorAdjustPlanar"));
-    return oem.begin && oem.end && oem.color_adjust;
+    // PIColorAdjustPlanar is the Ansel-era DLL's export; the PSI 2.4 build has
+    // only PIColorAdjustPlanar_8, so it is optional (coloradjust checks it).
+    return oem.begin && oem.end;
 }
 
 int begin(const Oem& oem, const std::wstring& dir, std::vector<unsigned char>& settings) {
@@ -118,6 +120,10 @@ int cmd_coloradjust(int argc, char** argv) {
     }
     Oem oem;
     if (!load(dir, oem) || begin(oem, dir, settings) != 0) {
+        return 1;
+    }
+    if (!oem.color_adjust) {
+        std::fprintf(stderr, "this PakonIMAu.dll has no PIColorAdjustPlanar\n");
         return 1;
     }
     std::vector<unsigned char> out(size_t{w} * h * 3);
@@ -244,8 +250,12 @@ int cmd_replay(int argc, char** argv) {
 //     buf <name> zero <bytes>
 //     buf <name> wstr <text>           UTF-16 string, NUL-terminated (file paths)
 //     poke <name> <offset> <hex>       DWORD into a buffer
-//     pokeref <name> <offset> <name2>  address of name2 into a buffer
+//     pokeref <name> <offset> <name2> [byte offset]
+//                                      address of name2 (+ offset) into a buffer
 //     call <export> <arg>...           up to 16 args: hex literal or @name
+//     callret <name> <offset> <export> <arg>...
+//                                      call, and store the return value in a
+//                                      DWORD of buffer <name> (PSI 2.4: KCDFS shifts)
 //     save <name> <bytes> <file>
 //   A token in "double quotes" may contain blanks.
 int cmd_script(int argc, char** argv) {
@@ -342,7 +352,8 @@ int cmd_script(int argc, char** argv) {
                 // process out of memory (exit 3 mid-roll).
                 std::vector<unsigned char>(std::strtoul(t[3].c_str(), nullptr, 0), 0).swap(b->data);
             }
-        } else if ((t[0] == "poke" || t[0] == "pokeref") && t.size() == 4) {
+        } else if ((t[0] == "poke" && t.size() == 4) ||
+                   (t[0] == "pokeref" && (t.size() == 4 || t.size() == 5))) {
             auto* b = find(t[1]);
             const size_t off = std::strtoul(t[2].c_str(), nullptr, 0);
             if (!b || off + 4 > b->data.size()) {
@@ -353,29 +364,49 @@ int cmd_script(int argc, char** argv) {
             if (t[0] == "poke") {
                 v = std::strtoul(t[3].c_str(), nullptr, 16);
             } else if (auto* r = find(t[3])) {
-                v = reinterpret_cast<DWORD>(r->data.data());
+                // optional byte offset into the referenced buffer (planes of one LUT buffer)
+                const size_t into = t.size() == 5 ? std::strtoul(t[4].c_str(), nullptr, 0) : 0;
+                if (into >= r->data.size()) {
+                    fail("pokeref offset beyond the buffer");
+                    continue;
+                }
+                v = reinterpret_cast<DWORD>(r->data.data() + into);
             } else {
                 fail("unknown buffer");
                 continue;
             }
             *reinterpret_cast<DWORD*>(b->data.data() + off) = v;
-        } else if (t[0] == "call" && t.size() >= 2) {
-            auto fn = reinterpret_cast<Fn16>(GetProcAddress(oem.dll, t[1].c_str()));
+        } else if ((t[0] == "call" && t.size() >= 2) || (t[0] == "callret" && t.size() >= 4)) {
+            // callret <name> <offset> <export> <arg>...: as call, and the return value
+            // goes into a DWORD of buffer <name> (a later call's descriptor field).
+            const bool ret = t[0] == "callret";
+            const size_t ex = ret ? 3 : 1; // token index of the export name
+            Named* dst = nullptr;
+            size_t dst_off = 0;
+            if (ret) {
+                dst = find(t[1]);
+                dst_off = std::strtoul(t[2].c_str(), nullptr, 0);
+                if (!dst || dst_off + 4 > dst->data.size()) {
+                    fail("bad callret destination");
+                    continue;
+                }
+            }
+            auto fn = reinterpret_cast<Fn16>(GetProcAddress(oem.dll, t[ex].c_str()));
             if (!fn) {
                 fail("unknown export");
                 continue;
             }
             DWORD a[16] = {};
-            for (size_t i = 2; i < t.size() && i - 2 < 16; ++i) {
+            for (size_t i = ex + 1; i < t.size() && i - ex - 1 < 16; ++i) {
                 if (t[i][0] == '@') {
                     auto* b = find(t[i].substr(1));
                     if (!b) {
                         fail("unknown buffer");
                         break;
                     }
-                    a[i - 2] = reinterpret_cast<DWORD>(b->data.data());
+                    a[i - ex - 1] = reinterpret_cast<DWORD>(b->data.data());
                 } else {
-                    a[i - 2] = std::strtoul(t[i].c_str(), nullptr, 16);
+                    a[i - ex - 1] = std::strtoul(t[i].c_str(), nullptr, 16);
                 }
             }
             if (rc) {
@@ -384,7 +415,10 @@ int cmd_script(int argc, char** argv) {
             const DWORD t0 = GetTickCount();
             const DWORD r = fn(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], a[9], a[10],
                                a[11], a[12], a[13], a[14], a[15]);
-            std::printf("%s -> %08lx (%lu ms)\n", t[1].c_str(), r, GetTickCount() - t0);
+            if (dst) {
+                *reinterpret_cast<DWORD*>(dst->data.data() + dst_off) = r;
+            }
+            std::printf("%s -> %08lx (%lu ms)\n", t[ex].c_str(), r, GetTickCount() - t0);
             std::fflush(stdout); // a pipe buffers: PakonX counts these as they come
         } else if (t[0] == "save" && t.size() == 4) {
             auto* b = find(t[1]);
@@ -409,7 +443,52 @@ int cmd_script(int argc, char** argv) {
 
 } // namespace
 
+// A crash inside the OEM DLL otherwise ends the process silently with the
+// NTSTATUS as exit code; name it and the address so it can be looked up in
+// PakonIMAu.dll (image base 0x10000000).
+LONG WINAPI report_crash(EXCEPTION_POINTERS* e) {
+    std::printf("EXCEPTION code=0x%08lx addr=%p\n", e->ExceptionRecord->ExceptionCode,
+                e->ExceptionRecord->ExceptionAddress);
+    const CONTEXT* c = e->ContextRecord;
+    std::printf("regs eax=%08lx ebx=%08lx ecx=%08lx edx=%08lx esi=%08lx edi=%08lx ebp=%08lx\n",
+                c->Eax, c->Ebx, c->Ecx, c->Edx, c->Esi, c->Edi, c->Ebp);
+    for (const DWORD reg : {c->Edi, c->Esi}) {
+        if (reg > 0x10000 && !IsBadReadPtr(reinterpret_cast<void*>(reg), 0x80)) {
+            const auto* p = reinterpret_cast<const DWORD*>(reg);
+            std::printf("  [%08lx]:", reg);
+            for (int i = 0; i < 32; ++i) {
+                std::printf(" %08lx", p[i]);
+            }
+            std::printf("\n");
+        }
+    }
+    // Stack words that point into the loaded PakonIMAu.dll (return addresses,
+    // innermost first; some are stale slots). The range comes from the module
+    // itself (PSI builds differ in size); each stack word is checked readable.
+    DWORD lo = 0;
+    DWORD hi = 0;
+    if (const auto* base = reinterpret_cast<const unsigned char*>(GetModuleHandleW(L"PakonIMAu.dll"))) {
+        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+        lo = reinterpret_cast<DWORD>(base);
+        hi = lo + nt->OptionalHeader.SizeOfImage;
+    }
+    const auto* sp = reinterpret_cast<const DWORD*>(e->ContextRecord->Esp);
+    std::printf("stack code refs:");
+    for (int i = 0; hi != 0 && i < 256 && !IsBadReadPtr(sp + i, sizeof(DWORD)); ++i) {
+        const DWORD w = sp[i];
+        if (w >= lo && w < hi) {
+            std::printf(" %08lx", w);
+        }
+    }
+    std::printf("\n");
+    std::fflush(stdout);
+    // 4, not 3: an out-of-memory process ends with 3 (cmd_script, buf zero).
+    ExitProcess(4);
+}
+
 int main(int argc, char** argv) {
+    SetUnhandledExceptionFilter(report_crash);
     if (argc >= 2 && std::strcmp(argv[1], "script") == 0) {
         return cmd_script(argc, argv);
     }
